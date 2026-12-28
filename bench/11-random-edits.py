@@ -23,6 +23,30 @@ template <class T> struct Trait { static int id() { return 1; } };
 inline int shared = counter();
 std::unique_ptr<Shape> make(int), other(int);
 int first(), second();
+struct Value { std::string s; int n = 401; Value(int k) : s(std::to_string(k)), n(k + 411) {} int len() const { return int(s.size()) + 421; }
+  int sum(Value o) const { return n + o.n + 431; } Value next() const { Value v(n + 441); return v; } static int none() { return 451; }
+  int operator()(int x) const { return x + 461; } Value &operator+=(int x) { n += x + 471; return *this; } virtual ~Value() {} virtual int kind() { return 481; }
+  struct Inner { int deep(int x) { return x + 491; } }; int later(); };
+inline int Value::later() { return n + 495 + 1; }
+namespace deep { namespace er { struct Tag { int id; }; inline int named(Tag t) { return t.id + 501; }
+  inline int lam(int x) { auto f = [x](int y) { return x + y + 511; }; static int calls = 521; return f(calls++); } } }
+inline int calm(int x) { /*t*/ return x + 531; }
+inline int calls_calm(int x) { std::string s = "abc"; return calm(x) + 541; }
+inline int pick(long x) { return int(x) + 551; }
+inline int uses_pick() { return pick(3) + 561; }
+inline int pick(int x) { return x + 571; }
+inline int by_ref(const std::vector<int> &v) { int r = 581; for (int x : v) r += x; return r; }
+constexpr int fixed(int x) { return x + 591; }
+template <class T> int temp(T x) { return int(x) + 601; }
+static inline int each(int x) { static int k = 611; return x + k++; }
+inline auto guess(int x) { return x + 621; }
+inline int local_type(int x) { struct L { int v; int get() { return v + 631; } }; std::vector<L> l{{x}, {641}}; return l[1].get() + l[0].get(); }
+inline int all() {
+  Value v(3); v += 2; Value::Inner i; int r = v.len() + v.sum(v) + v.next().n + Value::none() + v(4) + v.kind() + i.deep(5) + v.later();
+  r += deep::er::named({6}) + deep::er::lam(7) + uses_pick() + pick(8) + by_ref({1, 2, 3}) + fixed(9) + temp(10L) + each(11) + guess(12) + local_type(13);
+  try { r += calls_calm(5); } catch (int e) { r += e + 1000; }
+  return r;
+}
 '''
 A = '''#include "h.h"
 namespace { struct Local { int a[4]; int f() const { return a[1] + 21; } operator int() const { return a[0] * 31; } }; int hidden = 41; }
@@ -35,6 +59,8 @@ inline int in_source(int x) { static int calls = 151; return x + calls++; }
 template <class T> static int local_template(T x) { return int(x) + 161; }
 template <> struct Trait<Named> { static int id() { return 171; } };
 static int helper(int x) { switch (x % 4) { case 0: return 181; case 1: return 191; case 2: return 201; default: return x + 211; } }
+static int still(int x) { /*t*/ return x + 651; }
+static int guarded(int x) { try { std::string s = "xyz"; return still(x) + 661; } catch (int e) { return e + 2000; } }
 std::unique_ptr<Shape> make(int n) { return std::make_unique<Square>(n); }
 int first() {
   std::vector<Local> l(3, Local{{1, 2, 3, 4}}); std::vector<Named> n(2, Named{{221, 231}});
@@ -44,6 +70,7 @@ int first() {
   std::map<std::string, Named> m; m["a251"] = n[0]; for (auto &[k, v] : m) r += k[1] + v.k();
   std::sort(n.begin(), n.end(), [](const Named &a, const Named &b) { return a.s[0] > b.s[0]; });
   thread_local int t = 261; t += 1;
+  r += guarded(3) + all() + Value(6).kind();
   return r + f(5) + apply([](int x) { return x + 271; }, 4) + helper(r) + local_template(2.5) + Box<Named>(n[0]).size() + Trait<Named>::id() + t + hidden + Box<int>::made++;
 }
 '''
@@ -51,7 +78,7 @@ B = '''#include "h.h"
 struct Circle : Shape { int r = 301; int area() const override { return r + 311; } int twice() const override { return 321; } };
 static std::string text = "b331" + std::to_string(counter());
 std::unique_ptr<Shape> other(int n) { auto c = std::make_unique<Circle>(); c->r += n; return c; }
-int second() { std::vector<long> v{341, 351}; return total(v) + int(text.size()) + text[2] + apply([](int x) { return x - 361; }, 9) + Box<int>::made + shared + Trait<int>::id(); }
+int second() { std::vector<long> v{341, 351}; return total(v) + int(text.size()) + text[2] + apply([](int x) { return x - 361; }, 9) + Box<int>::made + shared + Trait<int>::id() + all() + pick(4) + deep::er::lam(3); }
 '''
 M = '''#include "h.h"
 #include <cstdio>
@@ -69,14 +96,18 @@ os.chdir(tempfile.mkdtemp())
 text = {'h.h': H, 'a.cc': A, 'b.cc': B, 'main.cc': M}
 for n, t in text.items():
     write(n, t)
-bad = parts = 0
+bad = parts = headers = 0
 for step in range(count + 1):
     what = 'start'
     if step:
-        name = rnd.choice(['a.cc', 'a.cc', 'a.cc', 'b.cc', 'b.cc', 'h.h'])
+        name = rnd.choice(['a.cc', 'a.cc', 'b.cc'] + ['h.h'] * 3)
         kind = rnd.random()
         numbers = [m for m in re.finditer(r'(?<![\w.])\d*1(?![\w.])|(?<=[abe])\d\d\d?(?=")', text[name]) if m.group() not in '10' and int(m.group()) > 10]
-        if kind < 0.75 or name == 'h.h':
+        if '/*t' in text[name] and rnd.random() < 0.15: # a function starts to throw, or stops
+            k = rnd.randrange(1, 9)
+            text[name] = text[name].replace('/*t*/', f'/*t{k}*/ if (x > 0) throw {k}; /*e*/') if '/*t*/' in text[name] else re.sub(r'/\*t\d.*?/\*e\*/', '/*t*/', text[name])
+            what = f'{name}: throws or not'
+        elif kind < 0.75 or name == 'h.h':
             m = rnd.choice(numbers)
             text[name] = text[name][:m.start()] + str(rnd.randrange(1, 90) * 10 + 1) + text[name][m.end():]
             what = f'{name}: a number in line {text[name][:m.start()].count(chr(10)) + 1}'
@@ -96,11 +127,14 @@ for step in range(count + 1):
     if g.returncode:
         sys.exit(f'the test program does not compile: {what}\n{e[:600]}')
     want, got = (subprocess.run(['./' + p], env=env, capture_output=True, text=True).stdout if os.path.exists(p) else '' for p in ('want', 'got'))
-    parts += 'functions of' in r.stderr
+    parts += 'only functions of' in r.stderr and 'headers' not in r.stderr.split('only functions of')[1][:12]
+    headers += bool(re.search(r'only functions of \d+ headers', r.stderr))
+    if 'WHY' in os.environ:
+        print(what, re.findall(r'whole file: .*|only functions.*|error: .*', r.stderr), flush=True)
     if r.returncode or want != got:
         bad += 1
         print(f'WRONG after edit {step}, {what}: exit {r.returncode}\n want {want.split()}\n got  {got.split()}\n{r.stderr[:500]}')
         if bad > 3:
             break
 subprocess.run([W + '/gccplus', '-stop'], env=env)
-print(f'seed {seed}: {step} edits, {parts} in function mode, {bad} wrong')
+print(f'seed {seed}: {step} edits, {parts} in function mode, {headers} in header mode, {bad} wrong')

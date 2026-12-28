@@ -6,6 +6,7 @@
      L path notes              fork the next layer, which reads the header list in path
      C number path object log notes    fork a compiler for one file
      F ... edits names          the same for the functions that changed only, see resident.h
+     B number path object log notes list    the same for new bodies of functions in headers, see resident_read_bodies
      Z                          stop all compilers
      K ...                      the same after an edit, see keep_mode
 
@@ -24,6 +25,7 @@
 #include "target.h"
 #include "diagnostic.h"
 #include "stringpool.h"
+#include "stor-layout.h"
 #include "attribs.h"
 #include "cpplib.h"
 #include "resident.h"
@@ -137,7 +139,7 @@ static const char **old_names;	/* hash table of what the old object defines */
 static size_t old_slots;
 
 /* This edit needs more than function mode can do.  */
-static void ATTRIBUTE_NORETURN
+void
 whole_file (const char *why)
 {
   fprintf (stderr, "gccplus: whole file: %s\n", why);
@@ -221,9 +223,18 @@ old_has (const char *name)
 
 static bool touches_main (tree, int = 0);
 
+bool resident_bodies_mode = false;
+static location_t bodies_from;	/* the new text starts after this */
+static unsigned next_body = 0;
+static bool was_nothrow;	/* its old body does not throw */
+static hash_set<tree> *dropped;	/* variables of headers that other objects initialize */
+static char *nothrow_path;	/* the functions of this file that do not throw, by their body and not by their type */
+
 static bool
 in_main_file (location_t loc)
 {
+  if (resident_bodies_mode)
+    return linemap_location_before_p (line_table, bodies_from, loc);
   const char *file = LOCATION_FILE (loc);
   return file && (file == main_input_filename || !strcmp (file, main_input_filename));
 }
@@ -277,6 +288,8 @@ touches_main (tree t, int depth)
     }
   if (DECL_P (t))
     {
+      if (resident_bodies_mode && is_edited (t))
+	return true;
       if (resident_function_mode ? is_edited (t) : in_main_file (DECL_SOURCE_LOCATION (t)))
 	return true;
       if (VAR_OR_FUNCTION_DECL_P (t) && DECL_LANG_SPECIFIC (t) && DECL_TEMPLATE_INFO (t)
@@ -407,6 +420,10 @@ emitted_elsewhere (symtab_node *symbol)
       DECL_EXTERNAL (symbol->decl) = 1;
       rename_symbol (symbol->decl, false);
     }
+  if (tree var = symbol->decl; resident_bodies_mode && VAR_P (var) && !TREE_PUBLIC (var)
+      && TREE_STATIC (var) && !decl_function_context (var) && !touches_main (var)
+      && (!TREE_READONLY (var) || (dropped && dropped->contains (var))))
+    whole_file ("a variable that each file has for itself");
   cgraph_node *node = dyn_cast<cgraph_node *> (symbol);
   if (!node || !node->definition)
     return false;
@@ -488,13 +505,306 @@ say (const char *text)
     _exit (1);
 }
 
+/* Where the text of a header changed, from the first changed character to after the last, in the old and in the new text.  */
+struct place { int line, column; };
+struct change { place from, to, new_from, new_to; bool found; };
+
+static bool
+before (place a, place b)
+{
+  return a.line < b.line || (a.line == b.line && a.column < b.column);
+}
+
+static place
+place_of (location_t loc)
+{
+  expanded_location e = expand_location (loc);
+  return { e.line, e.column };
+}
+
+/* The place in the new text of what is outside of all changes.  */
+static place
+moved (const vec<change> &all, place p)
+{
+  place r = p;
+  for (const change &c : all)
+    if (!before (p, c.to))
+      {
+	r.line = p.line + c.new_to.line - c.to.line;
+	r.column = p.line == c.to.line ? p.column + c.new_to.column - c.to.column : p.column;
+      }
+  return r;
+}
+
+static char *
+read_text (const char *path, size_t *size)
+{
+  int fd = open (path, O_RDONLY | O_CLOEXEC);
+  struct stat s;
+  if (fd < 0 || fstat (fd, &s))
+    whole_file ("cannot read a header");
+  char *text = XNEWVEC (char, s.st_size + 1);
+  if (read (fd, text, s.st_size) != s.st_size)
+    whole_file ("cannot read a header");
+  close (fd);
+  text[s.st_size] = 0;
+  *size = s.st_size;
+  return text;
+}
+
+/* Macros in the new text of FN whose definition comes after FN in the headers.  */
+static void
+check_macros (const char *p, const char *end, tree fn)
+{
+  while (p < end)
+    if (ISIDST (*p))
+      {
+	const char *q = p;
+	while (q < end && ISIDNUM (*q))
+	  q++;
+	cpp_hashnode *n = cpp_lookup (parse_in, (const unsigned char *) p, q - p);
+	if (cpp_user_macro_p (n) && n->value.macro
+	    && linemap_location_before_p (line_table, DECL_SOURCE_LOCATION (fn), n->value.macro->line))
+	  whole_file ("a macro from after the function");
+	p = q;
+      }
+    else if (ISDIGIT (*p))
+      while (p < end && ISIDNUM (*p))
+	p++;
+    else
+      p++;
+}
+
+/* LIST has a line for each header: its path, a tab and "line:column-line:column=line:column-line:column;" for each change.
+   Finds the functions around all changes and writes their new text to PATH, which becomes the main file.  The other objects
+   of the program call them by name, so that this object replaces their old code.  */
+static void
+resident_read_bodies (const char *list, const char *path)
+{
+  size_t size;
+  char *lines = read_text (list, &size);
+  FILE *out = fopen (path, "w");
+  if (!out)
+    whole_file ("cannot write the new bodies");
+  for (char *line = lines, *end; (end = strchr (line, '\n')); line = end + 1)
+    {
+      *end = 0;
+      char *p = strchr (line, '\t');
+      if (!p)
+	whole_file ("a bad request");
+      *p++ = 0;
+      struct stat s;
+      if (stat (line, &s))
+	whole_file ("cannot read a header");
+      auto_vec<change> all;
+      while (*p)
+	{
+	  change c = {};
+	  int n = 0;
+	  if (sscanf (p, "%d:%d-%d:%d=%d:%d-%d:%d;%n", &c.from.line, &c.from.column, &c.to.line, &c.to.column, &c.new_from.line,
+		      &c.new_from.column, &c.new_to.line, &c.new_to.column, &n) != 8 || !n)
+	    whole_file ("a bad request");
+	  p += n;
+	  all.safe_push (c);
+	}
+      char *text = read_text (line, &size);
+      auto_vec<char *> starts;
+      starts.safe_push (text);
+      for (char *q = text; (q = strchr (q, '\n')); )
+	starts.safe_push (++q);
+      auto at = [&] (place w) -> char *
+	{
+	  if (w.line < 1 || (unsigned) w.line > starts.length () || w.column < 1)
+	    whole_file ("no columns");
+	  char *r = starts[w.line - 1] + w.column - 1;
+	  if (r > text + size)
+	    whole_file ("no columns");
+	  return r;
+	};
+      const char *known = NULL;	/* the last file name, and whether it is this header */
+      bool same = false;
+      cgraph_node *node;
+      FOR_EACH_FUNCTION (node)
+	{
+	  tree fn = node->decl;
+	  function *f = DECL_STRUCT_FUNCTION (fn);
+	  if (!f || node->alias || node->thunk || DECL_CLONED_FUNCTION_P (fn) || decl_function_context (fn)
+	      || !DECL_SAVED_TREE (fn) || LAMBDA_FUNCTION_P (fn))
+	    continue;
+	  const char *file = LOCATION_FILE (DECL_SOURCE_LOCATION (fn));
+	  if (!file)
+	    continue;
+	  if (file != known)
+	    {
+	      struct stat o;
+	      same = !strcmp (lbasename (file), lbasename (line)) && !stat (file, &o) && o.st_ino == s.st_ino && o.st_dev == s.st_dev;
+	      known = file;
+	    }
+	  if (!same)
+	    continue;
+	  const place from = place_of (DECL_SOURCE_LOCATION (fn)), to = place_of (f->function_end_locus);
+	  bool any = false;
+	  for (change &c : all)
+	    if (before (from, c.from) && !before (to, c.to))
+	      any = c.found = true;
+	    else if (before (c.from, to) && before (from, c.to))
+	      whole_file ("an edit across the border of a function");
+	  if (!any)
+	    continue;
+	  if (linemap_location_from_macro_expansion_p (line_table, DECL_SOURCE_LOCATION (fn))
+	      || linemap_location_from_macro_expansion_p (line_table, f->function_end_locus))
+	    whole_file ("a function from a macro");
+	  if (!DECL_DECLARED_INLINE_P (fn) || !TREE_PUBLIC (fn) || DECL_REALLY_EXTERN (fn) || DECL_TEMPLATE_INFO (fn)
+	      || (DECL_CLASS_SCOPE_P (fn) && CLASSTYPE_TEMPLATE_INFO (DECL_CONTEXT (fn)))
+	      || DECL_DECLARED_CONSTEXPR_P (fn) || DECL_IMMEDIATE_FUNCTION_P (fn) || FNDECL_USED_AUTO (fn)
+	      || DECL_CONSTRUCTOR_P (fn) || DECL_DESTRUCTOR_P (fn) || DECL_DEFAULTED_FN (fn) || DECL_COROUTINE_P (fn)
+	      || lookup_attribute ("always_inline", DECL_ATTRIBUTES (fn)))
+	    whole_file ("an edit in a function that can matter to its callers");
+	  const place a = moved (all, from), b = moved (all, to);
+	  const char *first = at (a), *last = at (b);
+	  if (*last != '}' || last <= first)
+	    whole_file ("no end of the function");
+	  check_macros (first, last, fn);
+	  fprintf (out, "#line %d \"%s\"\n%*s", a.line, file, a.column - 1, "");
+	  fwrite (first, 1, last + 1 - first, out);
+	  fputc ('\n', out);
+	  edited.safe_push (fn);
+	}
+      for (change &c : all)
+	if (!c.found)
+	  whole_file ("an edit outside of plain functions");
+    }
+  if (fclose (out))
+    whole_file ("cannot write the new bodies");
+  bodies_from = line_table->highest_location;
+}
+
+tree
+resident_next_body (void)
+{
+  if (next_body == edited.length ())
+    return NULL_TREE;
+  tree fn = edited[next_body++];
+  /* As before its first body.  */
+  cgraph_node *node = cgraph_node::get (fn);
+  node->reset ();
+  node->definition = false;
+  for (tree p = DECL_ARGUMENTS (fn); p; p = DECL_CHAIN (p))
+    if (DECL_BY_REFERENCE (p))
+      {
+	TREE_TYPE (p) = TREE_TYPE (TREE_TYPE (p));
+	DECL_BY_REFERENCE (p) = 0;
+	TREE_ADDRESSABLE (p) = 0;
+	relayout_decl (p);
+      }
+  DECL_INITIAL (fn) = NULL_TREE;
+  DECL_SAVED_TREE (fn) = NULL_TREE;
+  DECL_RESULT (fn) = NULL_TREE;
+  DECL_STRUCT_FUNCTION (fn) = NULL;
+  TREE_ASM_WRITTEN (fn) = 0;
+  was_nothrow = TREE_NOTHROW (fn);
+  TREE_NOTHROW (fn) = TYPE_NOTHROW_P (TREE_TYPE (fn));
+  return fn;
+}
+
+static bool
+is_after (tree decl, tree fn)
+{
+  if (TREE_CODE (decl) == TEMPLATE_DECL)
+    decl = DECL_TEMPLATE_RESULT (decl);
+  const location_t loc = DECL_SOURCE_LOCATION (decl);
+  return loc > BUILTINS_LOCATION && !in_main_file (loc)
+	 && linemap_location_before_p (line_table, DECL_SOURCE_LOCATION (fn), loc);
+}
+
+/* The headers are complete, so that a name in the new body of FN can find what is declared after FN.  */
+void
+resident_check_name (tree fn, tree name)
+{
+  /* Members and parameters hide it.  */
+  if (DECL_CLASS_SCOPE_P (fn) && lookup_member (DECL_CONTEXT (fn), name, 0, false, tf_none))
+    return;
+  for (tree p = DECL_ARGUMENTS (fn); p; p = DECL_CHAIN (p))
+    if (DECL_NAME (p) == name)
+      return;
+  for (tree ns = decl_namespace_context (fn); ns; ns = ns == global_namespace ? NULL_TREE : CP_DECL_CONTEXT (ns))
+    if (tree found = get_namespace_binding (ns, name))
+      for (lkp_iterator i (found); i; ++i)
+	if (DECL_P (*i) && is_after (*i, fn) && *i != fn)
+	  whole_file ("a name from after the function");
+}
+
+static tree
+check_use (tree *tp, int *, void *data)
+{
+  tree fn = (tree) data, t = *tp;
+  if (VAR_OR_FUNCTION_DECL_P (t) && t != fn && DECL_NAMESPACE_SCOPE_P (t))
+    {
+      if (DECL_LANG_SPECIFIC (t) && DECL_TEMPLATE_INFO (t))
+	{
+	  if (TREE_CODE (DECL_TI_TEMPLATE (t)) == TEMPLATE_DECL && is_after (most_general_template (t), fn))
+	    whole_file ("a template from after the function");
+	}
+      else if (is_after (t, fn))
+	whole_file ("a declaration from after the function");
+    }
+  return NULL_TREE;
+}
+
+void
+resident_check_body (tree fn)
+{
+  if (seen_error ())
+    return;
+  cp_walk_tree_without_duplicates (&DECL_SAVED_TREE (fn), check_use, fn);
+  /* Callers have no exception handling for a function that does not throw.  */
+  if (was_nothrow && !TREE_NOTHROW (fn))
+    whole_file ("a function can throw now");
+  mark_used (fn);
+  TREE_USED (fn) = 1;
+  cgraph_node::get_create (fn)->force_output = true;
+}
+
+/* Functions that do not throw by their body: a list, after a whole file compiled.  In function mode, whether an edit
+   changes that for one of them.  */
+static void
+check_nothrow (void)
+{
+  if (resident_bodies_mode)
+    return;
+  cgraph_node *node;
+  if (!resident_function_mode)
+    {
+      FILE *f = fopen (nothrow_path, "w");
+      if (!f)
+	fatal_error (UNKNOWN_LOCATION, "cannot write %qs: %m", nothrow_path);
+      FOR_EACH_FUNCTION (node)
+	if (node->definition && TREE_NOTHROW (node->decl) && !TYPE_NOTHROW_P (TREE_TYPE (node->decl))
+	    && in_main_file (DECL_SOURCE_LOCATION (node->decl)))
+	  fprintf (f, "%s\n", IDENTIFIER_POINTER (DECL_ASSEMBLER_NAME (node->decl)));
+      fclose (f);
+      return;
+    }
+  size_t size;
+  char *text = read_text (nothrow_path, &size);
+  hash_set<tree> names;
+  for (char *p = text, *e; (e = strchr (p, '\n')); p = e + 1)
+    names.add (get_identifier_with_length (p, e - p));
+  FOR_EACH_FUNCTION (node)
+    if (node->definition && is_edited (node->decl) && !TREE_NOTHROW (node->decl)
+	&& names.contains (DECL_ASSEMBLER_NAME (node->decl)))
+      whole_file ("a function can throw now");
+}
+
 /* The file of this compiler becomes the main file.  The assembler reads its code from a pipe.  */
 static void
 start_compiler (char **field)
 {
   unit = atoi (field[1]);
   resident_function_mode = field[0][0] == 'F';
-  keep_mode = field[0][0] == 'K' || resident_function_mode;
+  resident_bodies_mode = field[0][0] == 'B';
+  keep_mode = field[0][0] == 'K' || resident_function_mode || resident_bodies_mode;
+  nothrow_path = concat (field[4], ".nothrow", NULL);
   waiting = false;
   if (getenv ("GCCPLUS_TIMES"))
     phase[0] = processor_time ();
@@ -529,6 +839,8 @@ start_compiler (char **field)
 	}
       read_old_names (field[7]);
     }
+  if (resident_bodies_mode)
+    resident_read_bodies (field[6], path);
   asm_out_file = fdopen (ends[1], "w");
   setvbuf (asm_out_file, NULL, _IOFBF, 1 << 18);
   targetm.asm_out.file_start ();
@@ -656,6 +968,17 @@ resident_step (void)
 void
 resident_filter_init (tree *list)
 {
+  if (resident_bodies_mode)
+    while (*list)
+      if (touches_main (TREE_VALUE (*list)))
+	list = &TREE_CHAIN (*list);
+      else
+	{
+	  if (!dropped)
+	    dropped = new hash_set<tree>;
+	  dropped->add (TREE_VALUE (*list));
+	  *list = TREE_CHAIN (*list);
+	}
   if (resident_function_mode)
     while (*list)
       if (tree decl = TREE_VALUE (*list); VAR_P (decl)
@@ -670,6 +993,8 @@ void
 resident_prepare_symbols (void)
 {
   stamp ("analysis");
+  if (unit >= 0 && !seen_error ())
+    check_nothrow ();
   if (!resident_function_mode || seen_error ())
     return;
   symtab_node *node;

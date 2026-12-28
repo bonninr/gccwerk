@@ -10,5 +10,8 @@ Performance comes first. These wait:
 - A package for x86-64-v2
 - -O1 and above
 - The test suite of RocksDB
-- `coding.cc` was compiled as a whole file in both timed runs of 07-edits.sh, but not when edited alone
-- After an edit that lets a function throw for the first time, unchanged callers in the same file can lack their exception handling
+- Functions with `always_inline`: record which files inline each, so that an edit compiles only those. Programs must run as fast as with plain GCC, so forced inlining stays
+- Header edits in constructors, destructors and templates compile whole files
+- Line numbers of header functions below an edit are old until the headers load again
+- Three files of Jolt Physics stop the compiler with an internal error in `analyze_functions` and compile with plain GCC instead
+- Files could start to compile while headers still load

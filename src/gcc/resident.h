@@ -23,6 +23,15 @@ extern bool resident_in_main (location_t);
 extern void resident_edited (tree);
 /* Leaves out variables that the old object initializes.  */
 extern void resident_filter_init (tree *);
+/* Header mode: new bodies for functions of headers that are in memory with their old bodies.  */
+extern bool resident_bodies_mode;
+/* The next such function, or null.  Its old body is gone.  */
+extern tree resident_next_body (void);
+/* The type of a token in the new text of a function, for names that mean something else at the end of the headers.  */
+extern void resident_check_name (tree, tree);
+/* After the new body is parsed.  */
+extern void resident_check_body (tree);
+extern void whole_file (const char *) ATTRIBUTE_NORETURN;
 /* Before the call graph is analyzed.  */
 extern void resident_prepare_symbols (void);
 

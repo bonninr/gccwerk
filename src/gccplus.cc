@@ -34,6 +34,7 @@
 #include <thread>
 #include <unistd.h>
 #include <unordered_map>
+#include <utility>
 #include <unordered_set>
 #include <vector>
 
@@ -146,6 +147,11 @@ struct Text { // of a file on disk
   ino_t inode = 0;
   uint64_t key = 0; // without comments
   unsigned round = 0; // the build that looked at it last
+  // If only bodies of functions changed since the shared headers loaded, bodies.o has the new ones and KEY stays the old one.
+  uint64_t real = 0;     // the key of what is there now
+  string text;           // that text
+  string base;           // the text of the shared headers in memory, if it is another one
+  uint64_t base_key = 0; // its key
 };
 struct File {
   string path;
@@ -184,13 +190,16 @@ static struct {
   vector<File> files;
   vector<Layer> layers;
   vector<vector<string>> groups; // headers of the layers
-  std::set<string> bad;          // headers that do not compile alone
+  bool late = false;             // the last group has the headers that need others
+  size_t lacking = 0;            // the first layer without some of its headers, as they have errors now
+  bool changed = false;          // a file is another one than in the last build
   std::unordered_map<string, Text> texts;
   std::unordered_map<string, std::set<string>> graph; // who includes what
   unsigned graph_state = 1, round = 1;
   std::unordered_set<string> words;                   // in the shared headers
   vector<string> link;
   bool exact = false, optimised = false, relink = false;
+  bool bodies = false; // bodies.o is part of the program
   int listener = -1; // a new call stops work in the background
   int fds[max_layers][2];
   pid_t root = 0;
@@ -211,11 +220,15 @@ static uint64_t key_of(const string &path, Text &t) {
   if (t.round == g.round) return t.key;
   t.round = g.round;
   struct stat s;
-  if (stat(path.c_str(), &s)) return t.size = -1, t.key = 1;
+  if (stat(path.c_str(), &s)) return t.size = -1, t.key = t.real = 1;
   if (t.size == s.st_size && t.inode == s.st_ino && t.time.tv_sec == s.st_mtim.tv_sec && t.time.tv_nsec == s.st_mtim.tv_nsec) return t.key;
   string text;
   read_file(path, text);
-  t = {s.st_mtim, s.st_size, s.st_ino, hash(without_comments(text)), g.round};
+  if (t.size >= 0 && t.base.empty()) t.base = std::move(t.text), t.base_key = t.key;
+  t.time = s.st_mtim, t.size = s.st_size, t.inode = s.st_ino;
+  t.key = t.real = hash(without_comments(text)), g.changed = true;
+  if (t.real == t.base_key) t.base.clear();
+  if (!path.starts_with("/usr/")) t.text = std::move(text);
   return t.key;
 }
 static uint64_t key_of(const string &path) { return key_of(path, g.texts[path]); }
@@ -338,7 +351,7 @@ static void choose_headers() {
         if (it->second.empty()) continue;
         spelled = it->second;
       }
-      if (!seen.insert(spelled).second || g.bad.count(spelled)) continue;
+      if (!seen.insert(spelled).second) continue;
       Use &u = uses[spelled];
       if (!u.count++) u.order = order++;
       u.system = found.empty();
@@ -471,33 +484,47 @@ static bool load(const vector<string> &headers) {
   return false;
 }
 // Loads a group of headers. If they do not compile, finds the ones to leave out.
-static void load_some(const vector<string> &headers) {
-  if (headers.empty() || g.layers.size() >= max_layers) return;
-  if (load(headers)) return;
-  if (headers.size() == 1) { g.bad.insert(headers[0]); return; }
-  // Without layers to spare, tests the halves and then loads all that is left as one.
-  vector<string> good;
-  auto test = [&](auto &self, vector<string> part) -> void {
-    vector<string> both = good;
-    both.insert(both.end(), part.begin(), part.end());
-    if (load(both)) { drop_layers(g.layers.size() - 1), good = both; return; }
-    if (part.size() == 1) { g.bad.insert(part[0]); return; }
-    self(self, {part.begin(), part.begin() + part.size() / 2}), self(self, {part.begin() + part.size() / 2, part.end()});
-  };
-  test(test, {headers.begin(), headers.begin() + headers.size() / 2}), test(test, {headers.begin() + headers.size() / 2, headers.end()});
-  if (!good.empty()) load(good);
+// Loads the headers without those that have errors, which it returns. The messages name them.
+static vector<string> load_some(vector<string> headers) {
+  vector<string> failed;
+  const string log = g.objdir + "/layers.log", mark = format("/layer%zu.h:", g.layers.size());
+  while (!headers.empty() && g.layers.size() < max_layers) {
+    std::error_code e;
+    const size_t before = fs::file_size(log, e);
+    if (load(headers)) break;
+    if (g.layers.empty()) break;
+    string text;
+    read_file(log, text);
+    std::set<size_t> lines;
+    for (size_t at = e ? 0 : before; (at = text.find(mark, at)) != text.npos;)
+      if (size_t n = strtoul(text.c_str() + (at += mark.size()), nullptr, 10); n && n <= headers.size()) lines.insert(n - 1);
+    if (lines.empty()) lines.insert(headers.size() - 1);
+    for (size_t n : lines) failed.push_back(headers[n]);
+    for (auto n = lines.rbegin(); n != lines.rend(); ++n) headers.erase(headers.begin() + *n);
+  }
+  return failed;
 }
 static void load_layers() {
   if (g.layers.empty() && !start_root()) return;
-  g.words.clear();
-  while (g.layers.size() <= g.groups.size() && g.layers.size() < max_layers) {
+  g.words.clear(), g.lacking = 0;
+  static bool first = true; // later, a header with an error stays in its group for when that is fixed
+  vector<string> late; // may need headers of a later group
+  for (size_t n = g.layers.size() - 1; n < g.groups.size() && g.layers.size() < max_layers;) {
     const size_t k = g.layers.size();
-    double t = now();
-    load_some(g.groups[k - 1]);
-    if (g.verbose) g.say += format("layer %zu: %zu headers, %.2f s\n", k, g.groups[k - 1].size(), now() - t);
-    if (g.layers.size() == k) g.groups.erase(g.groups.begin() + k - 1); // nothing of it is left
-    else g.groups[k - 1] = g.layers[k].headers;
+    const double t = now();
+    const bool last = n + 1 == g.groups.size();
+    vector<string> failed = load_some(g.groups[n]);
+    if (g.verbose) g.say += format("layer %zu: %zu headers, %.2f s, %zu not usable\n", k, g.groups[n].size(), now() - t, failed.size());
+    if (!first && !failed.empty() && !g.lacking) g.lacking = k;
+    if (g.layers.size() == k && !first) break; // the groups after it wait
+    if (first) {
+      if (g.layers.size() == k) g.groups.erase(g.groups.begin() + n);
+      else g.groups[n++] = g.layers[k].headers;
+      if (!g.late) late.insert(late.end(), failed.begin(), failed.end());
+      if (last && !late.empty()) g.groups.push_back(late), late.clear(), g.late = true;
+    } else ++n;
   }
+  first = false;
 }
 
 // The macro changes and includes of a file, in order, also those inside of #if. By text, as the file may never have compiled.
@@ -648,8 +675,8 @@ static bool make_base(size_t i) {
 }
 
 // Where a text differs from the old one, as "line:column-line:column;" from the first new character to after the last.
-// Empty if function mode would not do.
-static string find_edits(const string &old_text, const string &new_text) {
+// With BOTH, the same place in the old text and "=" come first. Empty if function mode would not do.
+static string find_edits(const string &old_text, const string &new_text, bool both = false) {
   const string olds = without_comments(old_text), news = without_comments(new_text);
   auto lines = [](const string &s) {
     vector<string_view> r;
@@ -659,7 +686,7 @@ static string find_edits(const string &old_text, const string &new_text) {
     }
     return r;
   };
-  const vector<string_view> a = lines(olds), b = lines(news), raw = lines(new_text);
+  const vector<string_view> a = lines(olds), b = lines(news), raw = lines(new_text), old_raw = lines(old_text);
   size_t p = 0, s = 0;
   while (p < a.size() && p < b.size() && a[p] == b[p]) ++p;
   while (s < a.size() - p && s < b.size() - p && a[a.size() - 1 - s] == b[b.size() - 1 - s]) ++s;
@@ -707,15 +734,15 @@ static string find_edits(const string &old_text, const string &new_text) {
     if (directive(a, h.a0, h.a1) || directive(b, h.b0, h.b1)) return "";
     auto x = nesting(a, h.a0, h.a1), y = nesting(b, h.b0, h.b1);
     if (x != y && (x != std::pair(0, 0) || y != std::pair(0, 0))) return "";
-    size_t l1 = h.b0, c1 = 0, l2 = h.b1, c2 = 0;
-    if (h.a0 < h.a1 && h.b0 < h.b1 && raw[h.b0] == b[h.b0] && raw[h.b1 - 1] == b[h.b1 - 1]) {
-      string_view f = a[h.a0], g1 = b[h.b0], e = a[h.a1 - 1], g2 = b[h.b1 - 1];
+    size_t l1 = h.b0, c1 = 0, l2 = h.b1, c2 = 0, o1 = h.a0, o2 = h.a1, d2 = 0;
+    if (h.a0 < h.a1 && h.b0 < h.b1) {
+      string_view f = old_raw[h.a0], g1 = raw[h.b0], e = old_raw[h.a1 - 1], g2 = raw[h.b1 - 1];
       while (c1 < f.size() && c1 < g1.size() && f[c1] == g1[c1]) ++c1;
       size_t back = 0, most = std::min(e.size() - (h.a1 - h.a0 == 1 ? c1 : 0), g2.size() - (h.b1 - h.b0 == 1 ? c1 : 0));
       while (back < most && e[e.size() - 1 - back] == g2[g2.size() - 1 - back]) ++back;
-      l2 = h.b1 - 1, c2 = g2.size() - back;
-      if (g1.substr(0, c1).find('\t') != string_view::npos || g2.find('\t') != string_view::npos) l1 = h.b0, c1 = 0, l2 = h.b1, c2 = 0;
+      l2 = h.b1 - 1, c2 = g2.size() - back, o2 = h.a1 - 1, d2 = e.size() - back;
     }
+    if (both) r += format("%zu:%zu-%zu:%zu=", o1 + 1, c1 + 1, o2 + 1, d2 + 1);
     r += format("%zu:%zu-%zu:%zu;", l1 + 1, c1 + 1, l2 + 1, c2 + 1);
   }
   return r;
@@ -934,6 +961,58 @@ static bool compile(vector<size_t> todo, bool whole = false, bool background = f
   return ok;
 }
 
+// For headers where only bodies of functions changed: compiles those functions once for the program, as every other object
+// calls them by name. Then the headers in memory and all objects can stay.
+static void new_bodies(const std::unordered_map<string, uint64_t> &loaded) {
+  static string made_for; // what bodies.o has
+  vector<std::pair<string, Text *>> changed;
+  string now_for, list;
+  bool good = !g.optimised && !g.exact && g.layers.size() > 1;
+  for (auto &[p, t] : g.texts) {
+    if (t.base.empty()) continue;
+    if (auto it = loaded.find(p); it == loaded.end() || it->second != t.base_key) continue;
+    changed.push_back({p, &t}), now_for += p + format(" %llx %llx\n", (unsigned long long)t.base_key, (unsigned long long)t.real);
+  }
+  std::sort(changed.begin(), changed.end());
+  if (changed.empty() || !good) {
+    if (g.bodies) g.bodies = false, g.relink = true;
+    made_for.clear();
+    for (auto &[p, t] : changed) t->key = t->real;
+    return;
+  }
+  if (!g.bodies || now_for != made_for) {
+    for (auto &[p, t] : changed) {
+      const string e = find_edits(t->base, t->text, true);
+      if (e.empty()) { good = false; break; }
+      list += p + "\t" + e + "\n";
+    }
+    const size_t me = g.files.size(); // its number for the claims
+    const int k = int(g.layers.size()) - 1;
+    const string at = g.objdir + "/bodies";
+    if (good) {
+      for (size_t n = 0; n < g.slots; ++n)
+        if (uint64_t c = g.claims[n]; (c & (since_edit - 1)) == me + 1) g.claims[n] = c & ~uint64_t(0xffffff);
+      write_file(at + ".txt", list);
+      good = ask(k, {"B", std::to_string(me), at + ".cc", at + ".new.o", at + ".log", at + ".notes", at + ".txt"});
+    }
+    for (string m; good;) {
+      size_t i;
+      int status;
+      if (!hear(k, m, 60000)) { drop_layers(0), good = false; break; }
+      if (sscanf(m.c_str(), "D %zu %d", &i, &status) != 2 || i != me) continue;
+      string log;
+      read_file(at + ".log", log);
+      if (g.verbose && (status || getenv("GCCPLUS_TIMES"))) g.say += log;
+      good = !status && !rename((at + ".new.o").c_str(), (at + ".o").c_str());
+      if (good && g.verbose) g.say += format("only functions of %zu headers\n", changed.size());
+      break;
+    }
+    made_for = good ? now_for : "";
+    g.relink = true, g.bodies = good;
+  }
+  for (auto &[p, t] : changed) t->key = good ? t->base_key : t->real;
+}
+
 static bool link_program(string &log, bool plain_names = false) {
   if (g.link.empty()) {
     vector<string> cmd = {g.gcc};
@@ -953,6 +1032,7 @@ static bool link_program(string &log, bool plain_names = false) {
    for (auto &a : g.link) {
     if (a == "GCCPLUS_OUT") cmd.push_back(g.out + ".new");
     else if (a == "GCCPLUS_OBJECTS.o") {
+      if (g.bodies) cmd.push_back(g.objdir + "/bodies.o"); // first, so that its functions win
       for (size_t i = 0; i < g.files.size(); ++i) {
         if (g.files[i].part) cmd.push_back(object(i, ".part.o"));
         cmd.push_back(object(i, g.files[i].part ? ".old.o" : ".o"));
@@ -1005,24 +1085,27 @@ static bool build() {
   const double start = now();
   ++g.round;
   for (auto &[p, t] : g.texts) key_of(p, t);
+  const bool changed = std::exchange(g.changed, false); // also since the last build
   stamp("build");
   if (g.files.empty()) {
     for (auto &s : g.sources) g.files.push_back({}), g.files.back().path = s;
     choose_headers();
     load_layers();
   }
+  static std::unordered_map<string, uint64_t> loaded; // the headers in memory
+  new_bodies(loaded);
   // Layers with a changed header load again.
   size_t stale = g.layers.size();
-  static std::unordered_map<string, uint64_t> loaded;
   for (size_t k = 1; k < g.layers.size() && stale == g.layers.size(); ++k)
     for (auto &h : closure({whole_path(format("%s/layer%zu.h", g.objdir.c_str(), k))})) {
       if (h.starts_with("/usr/")) continue;
       auto [it, added] = loaded.try_emplace(h, key_of(h));
       if (!added && it->second != key_of(h)) stale = std::min(stale, k);
     }
-  if (stale < g.layers.size()) {
+  if (g.lacking && changed) stale = std::min(stale, g.lacking);
+  if (stale < g.layers.size() || (g.lacking && changed)) {
     drop_layers(stale), load_layers();
-    for (auto &[h, k] : loaded) k = key_of(h);
+    for (auto &[h, k] : loaded) k = key_of(h), g.texts[h].base.clear();
   }
   const double layers = now();
   vector<size_t> todo;
@@ -1031,6 +1114,9 @@ static bool build() {
   const bool linked = !access(g.out.c_str(), X_OK);
   if (todo.empty() && linked && !g.relink) return true;
   if (!todo.empty() && !compile(todo)) return false;
+  // The files together found all includes. The keys from before that would not match in the next build.
+  for (auto &f : g.files)
+    if (f.built && f.key && f.needs_of != g.graph_state) f.key = key_with_headers(f), f.headers = key_of_headers(f);
   const double compiled = now();
   stamp("links");
   string log;

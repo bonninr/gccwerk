@@ -19,7 +19,7 @@ for f in ('resident.cc', 'resident.h'):
 edit('gcc/cp/Make-lang.in', ('\tcp/reflect.o cp/rtti.o \\\n', '\tcp/reflect.o cp/resident.o cp/rtti.o \\\n'))
 edit('gcc/cp/parser.cc',
      ('/* The parser.  */\nstatic cp_parser *cp_parser_new (cp_lexer *);\n',
-      '#include "resident.h"\n\n/* The parser.  */\nstatic cp_parser *cp_parser_new (cp_lexer *);\nstatic cp_lexer *cp_lexer_fill (cp_lexer *);\n'),
+      '#include "resident.h"\n\n/* The parser.  */\nstatic cp_parser *cp_parser_new (cp_lexer *);\nstatic cp_lexer *cp_lexer_fill (cp_lexer *);\nstatic void cp_parser_new_bodies (cp_parser *);\n'),
      ('  cp_token token;\n\n  /* It\'s possible that parsing the first pragma will load a PCH file,',
       '  cp_token token;\n\n  resident_init ();\n\n  /* It\'s possible that parsing the first pragma will load a PCH file,'),
      ('  cp_token *tok = lexer->buffer->quick_push (token);\n\n  uintptr_t filter = 0;\n  if (modules_p ())\n    filter = module_token_cdtor (parse_in, filter);\n',
@@ -74,6 +74,8 @@ cp_lexer_fill (cp_lexer *lexer)
 	  cp_lexer_get_preprocessor_token (C_LEX_STRING_NO_JOIN,
 					   lexer->buffer->quick_push (cp_token ()));
 	  cp_lexer_fill (lexer);
+	  if (resident_bodies_mode)
+	    cp_parser_new_bodies (parser);
 	  continue;
 	}
 
@@ -90,6 +92,7 @@ edit('gcc/cgraphunit.cc',
       '		if (!(symtab_elsewhere_hook && symtab_elsewhere_hook (edge->callee))\n		    && edge->callee->definition\n		    && (!DECL_EXTERNAL (edge->callee->decl)\n'),
      ('	    if (ref->referred->definition\n		&& (!DECL_EXTERNAL (ref->referred->decl)\n',
       '	    if (!(symtab_elsewhere_hook && symtab_elsewhere_hook (ref->referred))\n		&& ref->referred->definition\n		&& (!DECL_EXTERNAL (ref->referred->decl)\n'))
+edit('gcc/except.cc', ('  if (crtl->nothrow\n      && (cgraph_node::get', '  /* The server replaces functions one by one, so that callers must not rely on this.  */\n  extern void (*compiled_hook) (void);\n  if (crtl->nothrow && !(compiled_hook && !optimize)\n      && (cgraph_node::get'))
 edit('libcpp/files.cc',
      ('search_path_head (cpp_reader *pfile, const char *fname, int angle_brackets,\n\t\t  enum include_type type, bool suppress_diagnostic)\n{\n',
       'search_path_head (cpp_reader *pfile, const char *fname, int angle_brackets,\n\t\t  enum include_type type, bool suppress_diagnostic)\n{\n  /* Set below.  */\n  extern void (*cpp_included_hook) (const char *from, const char *to);\n'),
@@ -192,7 +195,67 @@ edit('gcc/cgraphunit.cc',
      ('bool (*symtab_elsewhere_hook) (symtab_node *);\n', 'bool (*symtab_elsewhere_hook) (symtab_node *);\n/* Called before the first analysis.  */\nvoid (*symtab_prepare_hook) (void);\n'),
      ('  /* Analysis adds static variables that in turn adds references to new functions.\n', '  if (first_time && symtab_prepare_hook)\n    symtab_prepare_hook ();\n\n  /* Analysis adds static variables that in turn adds references to new functions.\n'))
 edit('gcc/cp/parser.cc',
-     ('/* Parse an init-declarator.\n', '''/* In function mode, at the start of the body of a function outside of any class: skips the body if it has not changed.  The
+     ('/* Parse an init-declarator.\n', '''/* In header mode: the main file has functions of headers from their names on, each with its new body.  */
+
+static void
+cp_parser_new_bodies (cp_parser *parser)
+{
+  cp_lexer *lexer = parser->lexer;
+  while (tree fn = resident_next_body ())
+    {
+      void *p = obstack_alloc (&declarator_obstack, 0);
+      /* The parameters and what follows them have not changed.  */
+      if (cp_lexer_next_token_is_keyword (lexer, RID_OPERATOR))
+	{
+	  cp_lexer_consume_token (lexer);
+	  if (cp_lexer_next_token_is (lexer, CPP_OPEN_PAREN))
+	    cp_lexer_consume_token (lexer), cp_lexer_consume_token (lexer);
+	}
+      while (cp_lexer_next_token_is_not (lexer, CPP_OPEN_BRACE))
+	{
+	  if (cp_lexer_next_token_is (lexer, CPP_EOF) || cp_lexer_next_token_is_keyword (lexer, RID_TRY))
+	    whole_file ("a function of an unusual form");
+	  if (cp_lexer_next_token_is (lexer, CPP_OPEN_PAREN))
+	    {
+	      cp_lexer_consume_token (lexer);
+	      if (cp_parser_skip_to_closing_parenthesis (parser, false, false, true) != 1)
+		whole_file ("a function of an unusual form");
+	    }
+	  else
+	    cp_lexer_consume_token (lexer);
+	}
+      /* The names in the body.  */
+      cp_lexer_save_tokens (lexer);
+      int depth = 0;
+      cpp_ttype last = CPP_EOF;
+      do
+	{
+	  cp_token *token = cp_lexer_consume_token (lexer);
+	  if (token->type == CPP_OPEN_BRACE)
+	    depth++;
+	  else if (token->type == CPP_CLOSE_BRACE)
+	    depth--;
+	  else if (token->type == CPP_EOF)
+	    whole_file ("a function of an unusual form");
+	  else if (token->type == CPP_NAME && last != CPP_DOT && last != CPP_DEREF && last != CPP_SCOPE)
+	    resident_check_name (fn, token->u.value);
+	  last = token->type;
+	}
+      while (depth);
+      cp_lexer_rollback_tokens (lexer);
+      tree ns = decl_namespace_context (fn);
+      push_nested_namespace (ns);
+      push_unparsed_function_queues (parser);
+      start_preparsed_function (fn, NULL_TREE, SF_PRE_PARSED | SF_INCLASS_INLINE);
+      cp_parser_function_definition_after_declarator (parser, /*inline_p=*/true);
+      pop_unparsed_function_queues (parser);
+      pop_nested_namespace (ns);
+      resident_check_body (fn);
+      obstack_free (&declarator_obstack, p);
+    }
+}
+
+/* In function mode, at the start of the body of a function outside of any class: skips the body if it has not changed.  The
    object from before the edit has the code.  Returns false if the function has to compile, and sets *EDITED if because of
    an edit.  */
 
