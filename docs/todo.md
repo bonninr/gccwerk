@@ -11,3 +11,4 @@ Performance comes first. These wait:
 - -O1 and above
 - The test suite of RocksDB
 - `coding.cc` was compiled as a whole file in both timed runs of 07-edits.sh, but not when edited alone
+- After an edit that lets a function throw for the first time, unchanged callers in the same file can lack their exception handling
