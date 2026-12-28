@@ -170,6 +170,7 @@ struct File {
   bool part = false;           // N.part.o has functions that changed since N.o, and N.old.o is N.o with jumps to them
   bool try_part = false;       // compiles now in function mode
   string made;                 // the object that the compiler writes
+  bool again = false;          // has a copy of an inlined function that changed
   size_t size = 0;
   double start = 0, time = 0, user = 0, kernel = 0;
 };
@@ -200,6 +201,8 @@ static struct {
   vector<string> link;
   bool exact = false, optimised = false, relink = false;
   bool bodies = false; // bodies.o is part of the program
+  struct Body { string hash; bool inlined; };
+  std::map<string, Body> applied; // the functions in it. Files compile with them too, for what is inlined
   int listener = -1; // a new call stops work in the background
   int fds[max_layers][2];
   pid_t root = 0;
@@ -851,7 +854,7 @@ static bool compile(vector<size_t> todo, bool whole = false, bool background = f
   std::sort(todo.begin(), todo.end(), [](size_t a, size_t b) { return g.files[a].size > g.files[b].size; });
   for (size_t i : todo) {
     File &f = g.files[i];
-    const bool only_source = !whole && !g.optimised && f.built && !f.plain && f.headers == key_of_headers(f);
+    const bool only_source = !whole && !f.again && !g.optimised && f.built && !f.plain && f.headers == key_of_headers(f);
     f.edits.clear();
     if (only_source && !g.exact && !background) {
       read_file(f.path, f.reads);
@@ -876,7 +879,7 @@ static bool compile(vector<size_t> todo, bool whole = false, bool background = f
   bool stopped = false;
   auto done = [&](size_t i) {
     File &f = g.files[i];
-    f.key = key_with_headers(f), f.headers = key_of_headers(f), f.built = true;
+    f.key = key_with_headers(f), f.headers = key_of_headers(f), f.built = true, f.again = false;
     // Saved while it compiled: nobody knows which text the compiler read, so the next build makes all of it again.
     if (string text; !read_file(f.path, text) || text != f.reads) f.built = f.base = f.part = false, f.key = 0, f.keep = f.try_part = false;
     if (f.try_part) {
@@ -897,7 +900,7 @@ static bool compile(vector<size_t> todo, bool whole = false, bool background = f
       f.made = object(i, format(".new%u.o", ++number).c_str()); // a compiler that was stopped can still write to its own
       if (!f.try_part) read_file(f.path, f.reads);
       if (k < 0 || f.plain || (f.plain = misfit(f))) { plain.push_back(i); continue; }
-      if (!ask(k, {f.try_part ? "F" : f.keep ? "K" : "C", std::to_string(i), f.path, f.made, object(i, ".log"), object(i, ".notes"), f.try_part ? f.edits : "", object(i, ".names")})) { plain.push_back(i); continue; }
+      if (!ask(k, {f.try_part ? "F" : f.keep ? "K" : "C", std::to_string(i), f.path, f.made, object(i, ".log"), object(i, ".notes"), f.try_part ? f.edits : "", object(i, ".names"), g.bodies ? g.objdir + "/bodies.txt" : ""})) { plain.push_back(i); continue; }
       ++running;
     }
     if (!running) break;
@@ -963,6 +966,20 @@ static bool compile(vector<size_t> todo, bool whole = false, bool background = f
 
 // For headers where only bodies of functions changed: compiles those functions once for the program, as every other object
 // calls them by name. Then the headers in memory and all objects can stay.
+static void apply_bodies(std::map<string, decltype(g)::Body> now_there) {
+  std::set<string> changed; // among those that are copied into callers
+  for (auto &[name, b] : now_there)
+    if (auto it = g.applied.find(name); b.inlined && (it == g.applied.end() || it->second.hash != b.hash)) changed.insert(name);
+  for (auto &[name, b] : g.applied) if (b.inlined && !now_there.count(name)) changed.insert(name);
+  g.applied = std::move(now_there);
+  if (changed.empty()) return;
+  for (size_t i = 0; i < g.files.size(); ++i) {
+    string names;
+    if (g.files[i].plain || !read_file(object(i, ".log.nothrow.inlined"), names)) { g.files[i].again = true; continue; }
+    for (size_t at = 0, e; !g.files[i].again && (e = names.find('\n', at)) != names.npos; at = e + 1)
+      g.files[i].again = changed.count(names.substr(at, e - at));
+  }
+}
 static void new_bodies(const std::unordered_map<string, uint64_t> &loaded) {
   static string made_for; // what bodies.o has
   vector<std::pair<string, Text *>> changed;
@@ -977,6 +994,7 @@ static void new_bodies(const std::unordered_map<string, uint64_t> &loaded) {
   if (changed.empty() || !good) {
     if (g.bodies) g.bodies = false, g.relink = true;
     made_for.clear();
+    apply_bodies({});
     for (auto &[p, t] : changed) t->key = t->real;
     return;
   }
@@ -995,6 +1013,7 @@ static void new_bodies(const std::unordered_map<string, uint64_t> &loaded) {
       write_file(at + ".txt", list);
       good = ask(k, {"B", std::to_string(me), at + ".cc", at + ".new.o", at + ".log", at + ".notes", at + ".txt"});
     }
+    std::map<string, decltype(g)::Body> there;
     for (string m; good;) {
       size_t i;
       int status;
@@ -1003,11 +1022,19 @@ static void new_bodies(const std::unordered_map<string, uint64_t> &loaded) {
       string log;
       read_file(at + ".log", log);
       if (g.verbose && (status || getenv("GCCPLUS_TIMES"))) g.say += log;
+      const string mark = "gccplus: body: ";
+      for (size_t from = 0; (from = log.find(mark, from)) != log.npos;) {
+        char name[4096], hash[32];
+        int inlined;
+        if (sscanf(log.c_str() + (from += mark.size()), "%4095s %31s %d", name, hash, &inlined) == 3) there[name] = {hash, inlined != 0};
+      }
       good = !status && !rename((at + ".new.o").c_str(), (at + ".o").c_str());
       if (good && g.verbose) g.say += format("only functions of %zu headers\n", changed.size());
       break;
     }
     made_for = good ? now_for : "";
+    if (good) apply_bodies(std::move(there));
+    else apply_bodies({});
     g.relink = true, g.bodies = good;
   }
   for (auto &[p, t] : changed) t->key = good ? t->base_key : t->real;
@@ -1110,7 +1137,7 @@ static bool build() {
   const double layers = now();
   vector<size_t> todo;
   for (size_t i = 0; i < g.files.size(); ++i)
-    if (!g.files[i].built || g.files[i].key != key_with_headers(g.files[i])) todo.push_back(i);
+    if (!g.files[i].built || g.files[i].again || g.files[i].key != key_with_headers(g.files[i])) todo.push_back(i);
   const bool linked = !access(g.out.c_str(), X_OK);
   if (todo.empty() && linked && !g.relink) return true;
   if (!todo.empty() && !compile(todo)) return false;

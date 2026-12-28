@@ -35,6 +35,13 @@ inline int calls_calm(int x) { std::string s = "abc"; return calm(x) + 541; }
 inline int pick(long x) { return int(x) + 551; }
 inline int uses_pick() { return pick(3) + 561; }
 inline int pick(int x) { return x + 571; }
+#define FORCED __attribute__((always_inline)) inline
+FORCED int forced(int x) { return x + 671; }
+FORCED int forced_twice(int x) { int r = forced(x); r += 681; return r; }
+FORCED int forced_static(int x) { static int k = 691; return x + k++; }
+struct Fast { int v; FORCED int get() const { return v + 701; } FORCED Fast plus(const Fast &o) const { return Fast{v + o.v + 711}; } };
+inline int calls_forced(int x) { return forced_twice(x) + Fast{x}.plus(Fast{2}).get() + 721; }
+template <class T> int forced_in_template(T x) { return forced(int(x)) + 731; }
 inline int by_ref(const std::vector<int> &v) { int r = 581; for (int x : v) r += x; return r; }
 constexpr int fixed(int x) { return x + 591; }
 template <class T> int temp(T x) { return int(x) + 601; }
@@ -43,7 +50,7 @@ inline auto guess(int x) { return x + 621; }
 inline int local_type(int x) { struct L { int v; int get() { return v + 631; } }; std::vector<L> l{{x}, {641}}; return l[1].get() + l[0].get(); }
 inline int all() {
   Value v(3); v += 2; Value::Inner i; int r = v.len() + v.sum(v) + v.next().n + Value::none() + v(4) + v.kind() + i.deep(5) + v.later();
-  r += deep::er::named({6}) + deep::er::lam(7) + uses_pick() + pick(8) + by_ref({1, 2, 3}) + fixed(9) + temp(10L) + each(11) + guess(12) + local_type(13);
+  r += deep::er::named({6}) + deep::er::lam(7) + uses_pick() + pick(8) + calls_forced(2) + forced_static(1) + forced_in_template(3L) + by_ref({1, 2, 3}) + fixed(9) + temp(10L) + each(11) + guess(12) + local_type(13);
   try { r += calls_calm(5); } catch (int e) { r += e + 1000; }
   return r;
 }
@@ -58,6 +65,7 @@ int table[] = {121, 131, 141};
 inline int in_source(int x) { static int calls = 151; return x + calls++; }
 template <class T> static int local_template(T x) { return int(x) + 161; }
 template <> struct Trait<Named> { static int id() { return 171; } };
+static int own_forced(int x) { return forced(x) + forced_static(x) + Fast{x}.get() + 741; }
 static int helper(int x) { switch (x % 4) { case 0: return 181; case 1: return 191; case 2: return 201; default: return x + 211; } }
 static int still(int x) { /*t*/ return x + 651; }
 static int guarded(int x) { try { std::string s = "xyz"; return still(x) + 661; } catch (int e) { return e + 2000; } }
@@ -70,7 +78,7 @@ int first() {
   std::map<std::string, Named> m; m["a251"] = n[0]; for (auto &[k, v] : m) r += k[1] + v.k();
   std::sort(n.begin(), n.end(), [](const Named &a, const Named &b) { return a.s[0] > b.s[0]; });
   thread_local int t = 261; t += 1;
-  r += guarded(3) + all() + Value(6).kind();
+  r += guarded(3) + own_forced(4) + all() + Value(6).kind();
   return r + f(5) + apply([](int x) { return x + 271; }, 4) + helper(r) + local_template(2.5) + Box<Named>(n[0]).size() + Trait<Named>::id() + t + hidden + Box<int>::made++;
 }
 '''
@@ -78,7 +86,7 @@ B = '''#include "h.h"
 struct Circle : Shape { int r = 301; int area() const override { return r + 311; } int twice() const override { return 321; } };
 static std::string text = "b331" + std::to_string(counter());
 std::unique_ptr<Shape> other(int n) { auto c = std::make_unique<Circle>(); c->r += n; return c; }
-int second() { std::vector<long> v{341, 351}; return total(v) + int(text.size()) + text[2] + apply([](int x) { return x - 361; }, 9) + Box<int>::made + shared + Trait<int>::id() + all() + pick(4) + deep::er::lam(3); }
+int second() { std::vector<long> v{341, 351}; return total(v) + int(text.size()) + text[2] + apply([](int x) { return x - 361; }, 9) + Box<int>::made + shared + Trait<int>::id() + forced_twice(5) + all() + pick(4) + deep::er::lam(3); }
 '''
 M = '''#include "h.h"
 #include <cstdio>

@@ -74,7 +74,7 @@ cp_lexer_fill (cp_lexer *lexer)
 	  cp_lexer_get_preprocessor_token (C_LEX_STRING_NO_JOIN,
 					   lexer->buffer->quick_push (cp_token ()));
 	  cp_lexer_fill (lexer);
-	  if (resident_bodies_mode)
+	  if (resident_has_bodies ())
 	    cp_parser_new_bodies (parser);
 	  continue;
 	}

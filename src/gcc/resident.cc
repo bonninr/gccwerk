@@ -225,9 +225,12 @@ static bool touches_main (tree, int = 0);
 
 bool resident_bodies_mode = false;
 static location_t bodies_from;	/* the new text starts after this */
+static auto_vec<tree> patched;	/* the functions with new bodies */
 static unsigned next_body = 0;
+static const char *source_after_bodies;	/* a file that compiles with these bodies */
 static bool was_nothrow;	/* its old body does not throw */
 static hash_set<tree> *dropped;	/* variables of headers that other objects initialize */
+static hash_set<tree> *inlined;	/* functions with always_inline that this file uses */
 static char *nothrow_path;	/* the functions of this file that do not throw, by their body and not by their type */
 
 static bool
@@ -427,6 +430,13 @@ emitted_elsewhere (symtab_node *symbol)
   cgraph_node *node = dyn_cast<cgraph_node *> (symbol);
   if (!node || !node->definition)
     return false;
+  if (DECL_DISREGARD_INLINE_LIMITS (node->decl) && !DECL_IN_SYSTEM_HEADER (node->decl)
+      && !in_main_file (DECL_SOURCE_LOCATION (node->decl)))
+    {
+      if (!inlined)
+	inlined = new hash_set<tree>;
+      inlined->add (DECL_ASSEMBLER_NAME (node->decl));
+    }
   if (phase[0])
     phase[2] = processor_time ();
   tree decl = node->decl;
@@ -466,7 +476,7 @@ emitted_elsewhere (symtab_node *symbol)
 static void
 at_step (cpp_reader *)
 {
-  resident_at_step = waiting;
+  resident_at_step = waiting || source_after_bodies;
 }
 
 static void
@@ -658,7 +668,7 @@ resident_read_bodies (const char *list, const char *path)
 	      || (DECL_CLASS_SCOPE_P (fn) && CLASSTYPE_TEMPLATE_INFO (DECL_CONTEXT (fn)))
 	      || DECL_DECLARED_CONSTEXPR_P (fn) || DECL_IMMEDIATE_FUNCTION_P (fn) || FNDECL_USED_AUTO (fn)
 	      || DECL_CONSTRUCTOR_P (fn) || DECL_DESTRUCTOR_P (fn) || DECL_DEFAULTED_FN (fn) || DECL_COROUTINE_P (fn)
-	      || lookup_attribute ("always_inline", DECL_ATTRIBUTES (fn)))
+	      || lookup_attribute ("gnu_inline", DECL_ATTRIBUTES (fn)))
 	    whole_file ("an edit in a function that can matter to its callers");
 	  const place a = moved (all, from), b = moved (all, to);
 	  const char *first = at (a), *last = at (b);
@@ -668,7 +678,15 @@ resident_read_bodies (const char *list, const char *path)
 	  fprintf (out, "#line %d \"%s\"\n%*s", a.line, file, a.column - 1, "");
 	  fwrite (first, 1, last + 1 - first, out);
 	  fputc ('\n', out);
-	  edited.safe_push (fn);
+	  patched.safe_push (fn);
+	  if (resident_bodies_mode)
+	    {
+	      edited.safe_push (fn);
+	      char *body = xstrndup (first, last - first);
+	      fprintf (stderr, "gccplus: body: %s %llx %d\n", IDENTIFIER_POINTER (DECL_ASSEMBLER_NAME (fn)),
+		       (unsigned long long) hash_name (body), (int) DECL_DISREGARD_INLINE_LIMITS (fn));
+	      free (body);
+	    }
 	}
       for (change &c : all)
 	if (!c.found)
@@ -679,12 +697,18 @@ resident_read_bodies (const char *list, const char *path)
   bodies_from = line_table->highest_location;
 }
 
+bool
+resident_has_bodies (void)
+{
+  return next_body < patched.length ();
+}
+
 tree
 resident_next_body (void)
 {
-  if (next_body == edited.length ())
+  if (!resident_has_bodies ())
     return NULL_TREE;
-  tree fn = edited[next_body++];
+  tree fn = patched[next_body++];
   /* As before its first body.  */
   cgraph_node *node = cgraph_node::get (fn);
   node->reset ();
@@ -760,6 +784,8 @@ resident_check_body (tree fn)
   /* Callers have no exception handling for a function that does not throw.  */
   if (was_nothrow && !TREE_NOTHROW (fn))
     whole_file ("a function can throw now");
+  if (!resident_bodies_mode)
+    return;
   mark_used (fn);
   TREE_USED (fn) = 1;
   cgraph_node::get_create (fn)->force_output = true;
@@ -847,6 +873,13 @@ start_compiler (char **field)
   if (claims && !optimize)
     symtab_elsewhere_hook = emitted_elsewhere;
   symtab_prepare_hook = resident_prepare_symbols;
+  if (!resident_bodies_mode && field[8] && *field[8])
+    {
+      char *bodies = concat (object, ".cc", NULL);
+      resident_read_bodies (field[8], bodies);
+      source_after_bodies = path;
+      path = bodies;
+    }
   if (!cpp_push_include (parse_in, path))
     fatal_error (UNKNOWN_LOCATION, "cannot read %qs", path);
 }
@@ -854,6 +887,15 @@ start_compiler (char **field)
 bool
 resident_step (void)
 {
+  if (resident_at_step && source_after_bodies)
+    {
+      resident_at_step = false;
+      const char *path = source_after_bodies;
+      source_after_bodies = NULL;
+      if (!cpp_push_include (parse_in, path))
+	fatal_error (UNKNOWN_LOCATION, "cannot read %qs", path);
+      return true;
+    }
   if (!waiting || !resident_at_step)
     {
       if (phase[0])
@@ -928,9 +970,9 @@ resident_step (void)
       if (n <= 0)
 	_exit (0);
       text[n] = 0;
-      char *field[8] = {};
+      char *field[10] = {};
       int fields = 0;
-      for (char *p = text; p < text + n && fields < 8; p += strlen (p) + 1)
+      for (char *p = text; p < text + n && fields < 10; p += strlen (p) + 1)
 	field[fields++] = p;
       if (field[0][0] == 'Z')
 	{
@@ -1038,6 +1080,19 @@ resident_finish (void)
     return;
   stamp ("code written");
   write_notes ();
+  if (!resident_bodies_mode)
+    {
+      /* The copies of these are in the object, so that an edit of one compiles this file again.  After an edit of the
+	 source, code from before it stays in use too.  */
+      const char *path = concat (nothrow_path, ".inlined", NULL);
+      FILE *f = fopen (path, keep_mode ? "a" : "w");
+      if (!f)
+	fatal_error (UNKNOWN_LOCATION, "cannot write %qs: %m", path);
+      if (inlined)
+	for (tree name : *inlined)
+	  fprintf (f, "%s\n", IDENTIFIER_POINTER (name));
+      fclose (f);
+    }
   if (phase[0])
     {
       int functions = 0;
