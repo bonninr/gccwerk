@@ -1,0 +1,106 @@
+"""Random edits of two files with every kind of function. After each, the program must print what the one from GCC prints.
+Usage: 11-random-edits.py [edits] [seed]"""
+import os, random, re, subprocess, sys, tempfile, time
+W = os.environ.get('W', '/root/gccplus')
+env = dict(os.environ, PATH=W + '/stock/bin:' + os.environ['PATH'], LD_LIBRARY_PATH=W + '/stock/lib64', GCCPLUS_CC1=os.environ.get('GCCPLUS_CC1', W + '/b-dev/gcc/cc1plus'))
+count, seed = int(sys.argv[1]) if len(sys.argv) > 1 else 25, int(sys.argv[2]) if len(sys.argv) > 2 else 1
+rnd = random.Random(seed)
+H = '''#pragma once
+#include <algorithm>
+#include <functional>
+#include <map>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <vector>
+struct Shape { virtual ~Shape() {} virtual int area() const = 0; virtual int twice() const { return 2 * area() + 11; } };
+template <class T> struct Box { T v; Box(T x) : v(x) {} ~Box() {} int size() const { return sizeof(T); } T get() const { return v; } static int made; };
+template <class T> int Box<T>::made = 5;
+inline int counter() { static int n = 100; return ++n; }
+template <class T> int total(const std::vector<T> &v) { int r = 0; for (auto &x : v) r += int(x); return r; }
+template <class F> int apply(F f, int x) { return f(x) + 7; }
+template <class T> struct Trait { static int id() { return 1; } };
+inline int shared = counter();
+std::unique_ptr<Shape> make(int), other(int);
+int first(), second();
+'''
+A = '''#include "h.h"
+namespace { struct Local { int a[4]; int f() const { return a[1] + 21; } operator int() const { return a[0] * 31; } }; int hidden = 41; }
+struct Named { short s[2]; int k() const { return s[0] + 51; } operator int() const { return s[1] + 61; } };
+struct Square : Shape { int n; Square(int x) : n(x + 71) {} ~Square() { hidden += 81; } int area() const override { return n * 3; } };
+struct Error : std::runtime_error { int code; Error(int c) : std::runtime_error("e91"), code(c + 101) {} };
+static int start = counter() + 111;
+int table[] = {121, 131, 141};
+inline int in_source(int x) { static int calls = 151; return x + calls++; }
+template <class T> static int local_template(T x) { return int(x) + 161; }
+template <> struct Trait<Named> { static int id() { return 171; } };
+static int helper(int x) { switch (x % 4) { case 0: return 181; case 1: return 191; case 2: return 201; default: return x + 211; } }
+std::unique_ptr<Shape> make(int n) { return std::make_unique<Square>(n); }
+int first() {
+  std::vector<Local> l(3, Local{{1, 2, 3, 4}}); std::vector<Named> n(2, Named{{221, 231}});
+  int r = total(l) + total(n) + l[0].f() + n[0].k() + start + table[1] + in_source(1) + in_source(2);
+  try { if (r > 0) throw Error(r); } catch (const Error &e) { r += e.code + e.what()[1]; }
+  std::function<int(int)> f = [r](int x) { return x * 3 + r + 241; };
+  std::map<std::string, Named> m; m["a251"] = n[0]; for (auto &[k, v] : m) r += k[1] + v.k();
+  std::sort(n.begin(), n.end(), [](const Named &a, const Named &b) { return a.s[0] > b.s[0]; });
+  thread_local int t = 261; t += 1;
+  return r + f(5) + apply([](int x) { return x + 271; }, 4) + helper(r) + local_template(2.5) + Box<Named>(n[0]).size() + Trait<Named>::id() + t + hidden + Box<int>::made++;
+}
+'''
+B = '''#include "h.h"
+struct Circle : Shape { int r = 301; int area() const override { return r + 311; } int twice() const override { return 321; } };
+static std::string text = "b331" + std::to_string(counter());
+std::unique_ptr<Shape> other(int n) { auto c = std::make_unique<Circle>(); c->r += n; return c; }
+int second() { std::vector<long> v{341, 351}; return total(v) + int(text.size()) + text[2] + apply([](int x) { return x - 361; }, 9) + Box<int>::made + shared + Trait<int>::id(); }
+'''
+M = '''#include "h.h"
+#include <cstdio>
+int main() { int a = first(), b = second(), c = first(); auto s = make(3), o = other(4); printf("%d %d %d %d %d %d %d %d\\n", a, b, c, s->area(), s->twice(), o->area(), o->twice(), counter()); s.reset(); printf("%d\\n", first()); }
+'''
+extra = ['static int more{n}(int x) {{ std::vector<short> v(x, 2); return total(v) + {k}; }}\nint use{n} = more{n}(3);\n', 'int plain{n}() {{ return {k}; }}\n', 'struct New{n} {{ long a[{n} + 1]; operator int() const {{ return {k}; }} }};\nint nu{n} = total(std::vector<New{n}>(2));\n']
+
+
+def write(name, text):
+    with open(name, 'w', newline='\n') as f:
+        f.write(text)
+
+
+os.chdir(tempfile.mkdtemp())
+text = {'h.h': H, 'a.cc': A, 'b.cc': B, 'main.cc': M}
+for n, t in text.items():
+    write(n, t)
+bad = parts = 0
+for step in range(count + 1):
+    what = 'start'
+    if step:
+        name = rnd.choice(['a.cc', 'a.cc', 'a.cc', 'b.cc', 'b.cc', 'h.h'])
+        kind = rnd.random()
+        numbers = [m for m in re.finditer(r'(?<![\w.])\d*1(?![\w.])|(?<=[abe])\d\d\d?(?=")', text[name]) if m.group() not in '10' and int(m.group()) > 10]
+        if kind < 0.75 or name == 'h.h':
+            m = rnd.choice(numbers)
+            text[name] = text[name][:m.start()] + str(rnd.randrange(1, 90) * 10 + 1) + text[name][m.end():]
+            what = f'{name}: a number in line {text[name][:m.start()].count(chr(10)) + 1}'
+        elif kind < 0.9:
+            text[name] = text[name].replace('\nint ' + ('first' if name == 'a.cc' else 'second'), '\n' + rnd.choice(extra).format(n=step, k=step * 10 + 1) + 'int ' + ('first' if name == 'a.cc' else 'second'), 1)
+            what = f'{name}: a new declaration'
+        else:
+            text[name] = text[name].replace('[4]', '[5]', 1) if '[4]' in text[name] else text[name].replace('short s[2]', 'int s[2]').replace('return 321', 'return 322')
+            what = f'{name}: another layout'
+        if rnd.random() < 0.5: # some saves come while the server compiles in the background
+            time.sleep(rnd.random() * 0.2)
+        write(name, text[name])
+    # both compile at the same time, as the time does not matter here
+    g = subprocess.Popen('for f in a b main; do g++ -std=c++20 -c $f.cc & done; wait; g++ -o want a.o b.o main.o', shell=True, env=env, stderr=subprocess.PIPE)
+    r = subprocess.run([W + '/gccplus', '-v', '-o', 'got', '--', '-std=c++20', 'main.cc', 'a.cc', 'b.cc'], env=env, capture_output=True, text=True, timeout=60)
+    e = g.communicate()[1].decode()
+    if g.returncode:
+        sys.exit(f'the test program does not compile: {what}\n{e[:600]}')
+    want, got = (subprocess.run(['./' + p], env=env, capture_output=True, text=True).stdout if os.path.exists(p) else '' for p in ('want', 'got'))
+    parts += 'functions of' in r.stderr
+    if r.returncode or want != got:
+        bad += 1
+        print(f'WRONG after edit {step}, {what}: exit {r.returncode}\n want {want.split()}\n got  {got.split()}\n{r.stderr[:500]}')
+        if bad > 3:
+            break
+subprocess.run([W + '/gccplus', '-stop'], env=env)
+print(f'seed {seed}: {step} edits, {parts} in function mode, {bad} wrong')

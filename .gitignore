@@ -1,0 +1,5 @@
+work/
+cpp.o/
+*.gch
+a.out
+.claude/

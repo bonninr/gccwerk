@@ -1,0 +1,1185 @@
+// gccplus: fast C++ builds for quick iteration, made from GCC and mold.
+//
+//   gccplus [-j N] [-o app] [-objdir DIR] [-v] [-once] [-fresh] [-exact] -- <g++ flags> a.cc b.cc ... [libraries]
+//   gccplus -stop [-objdir DIR]
+//
+// The first call starts a server. It keeps cc1plus processes in memory, called layers, that have parsed the shared
+// headers. Each layer is a fork of the one before it with more headers. A source file compiles in a fork of the last
+// layer. After an edit, only the files that include something changed compile again.
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <cmath>
+#include <chrono>
+#include <cstdarg>
+#include <csignal>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <elf.h>
+#include <fcntl.h>
+#include <filesystem>
+#include <map>
+#include <poll.h>
+#include <set>
+#include <string>
+#include <string_view>
+#include <sys/file.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <thread>
+#include <unistd.h>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+using std::string, std::string_view, std::vector;
+namespace fs = std::filesystem;
+
+static double now() {
+  return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+static string format(const char *f, ...) {
+  va_list a;
+  va_start(a, f);
+  char *s = nullptr;
+  int n = vasprintf(&s, f, a);
+  va_end(a);
+  string r(s, n);
+  free(s);
+  return r;
+}
+static bool read_file(const string &path, string &text) {
+  int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return false;
+  struct stat s;
+  fstat(fd, &s);
+  text.resize(s.st_size);
+  size_t at = 0;
+  for (ssize_t n; at < text.size() && (n = read(fd, text.data() + at, text.size() - at)) > 0;) at += n;
+  close(fd);
+  text.resize(at);
+  return true;
+}
+static bool write_file(const string &path, string_view text) {
+  FILE *f = fopen(path.c_str(), "we");
+  if (!f) return false;
+  bool ok = fwrite(text.data(), 1, text.size(), f) == text.size();
+  return !fclose(f) && ok;
+}
+static uint64_t hash(string_view s, uint64_t h = 0x9e3779b97f4a7c15) {
+  for (; s.size() >= 8; s.remove_prefix(8)) {
+    uint64_t w;
+    memcpy(&w, s.data(), 8);
+    h = (h ^ w) * 0xff51afd7ed558ccd, h ^= h >> 32;
+  }
+  for (unsigned char c : s) h = (h ^ c) * 0x100000001b3;
+  h ^= h >> 29;
+  return h * 0xc4ceb9fe1a85ec53;
+}
+// Runs a command and returns its status. Its messages go to `out`.
+static int run(const vector<string> &cmd, string *out = nullptr) {
+  int ends[2];
+  if (pipe2(ends, O_CLOEXEC)) return -1;
+  pid_t p = vfork();
+  if (p == 0) {
+    vector<char *> a;
+    for (auto &s : cmd) a.push_back(const_cast<char *>(s.c_str()));
+    a.push_back(nullptr);
+    dup2(ends[1], 1), dup2(ends[1], 2);
+    execvp(a[0], a.data());
+    _exit(127);
+  }
+  close(ends[1]);
+  char room[65536];
+  for (ssize_t n; (n = read(ends[0], room, sizeof room)) > 0 || (n < 0 && errno == EINTR);)
+    if (out && n > 0) out->append(room, n);
+  close(ends[0]);
+  int status;
+  while (waitpid(p, &status, 0) < 0 && errno == EINTR) {}
+  return status;
+}
+static bool ends_with_any(string_view s, std::initializer_list<const char *> all) {
+  return std::any_of(all.begin(), all.end(), [&](const char *e) { return s.ends_with(e); });
+}
+
+// The text without comments. Line breaks stay, as code can use its line number.
+static string without_comments(string_view s) {
+  string r;
+  r.reserve(s.size());
+  for (size_t i = 0; i < s.size();) {
+    if (s[i] == '/' && i + 1 < s.size() && s[i + 1] == '/') {
+      while (i < s.size() && s[i] != '\n') i += s[i] == '\\' && i + 1 < s.size() ? 2 : 1;
+      while (!r.empty() && (r.back() == ' ' || r.back() == '\t')) r.pop_back();
+    } else if (s[i] == '/' && i + 1 < s.size() && s[i + 1] == '*') {
+      size_t e = s.find("*/", i + 2);
+      e = e == s.npos ? s.size() : e + 2;
+      r += ' ';
+      for (; i < e; ++i) if (s[i] == '\n') r += '\n';
+    } else if (s[i] == 'R' && i + 1 < s.size() && s[i + 1] == '"') {
+      size_t open = s.find('(', i);
+      if (open == s.npos || open - i > 18) { r += s[i++]; continue; }
+      string end = ")" + string(s.substr(i + 2, open - i - 2)) + "\"";
+      size_t e = s.find(end, open);
+      e = e == s.npos ? s.size() : e + end.size();
+      r += s.substr(i, e - i), i = e;
+    } else if (s[i] == '"' || (s[i] == '\'' && !(i && isalnum((unsigned char)s[i - 1])))) {
+      const char q = s[i];
+      r += s[i++];
+      while (i < s.size() && s[i] != q && s[i] != '\n') {
+        if (s[i] == '\\' && i + 1 < s.size()) r += s[i++];
+        r += s[i++];
+      }
+      if (i < s.size()) r += s[i++];
+    } else r += s[i++];
+  }
+  return r;
+}
+
+struct Text { // of a file on disk
+  timespec time{};
+  off_t size = -1;
+  ino_t inode = 0;
+  uint64_t key = 0; // without comments
+  unsigned round = 0; // the build that looked at it last
+};
+struct File {
+  string path;
+  uint64_t key = 0;            // what the object was made from
+  vector<Text *> needs;        // all headers, also indirect ones
+  unsigned needs_of = 0;       // the state of the include graph that they are from, 0 if not known
+  vector<string> notes;        // headers that it includes itself
+  bool plain = false;          // compiles without the shared headers
+  bool built = false;
+  uint64_t headers = 0;        // the part of the key for what it includes
+  bool base = false;           // the object from before the first edit is in N.base.o, for functions from headers
+  bool keep = false;           // compiles now with that
+  string text;                 // what N.o was made from
+  string edits;                // function mode: where the text differs from that
+  string reads;                // the text that compiles now
+  bool part = false;           // N.part.o has functions that changed since N.o, and N.old.o is N.o with jumps to them
+  bool try_part = false;       // compiles now in function mode
+  string made;                 // the object that the compiler writes
+  size_t size = 0;
+  double start = 0, time = 0, user = 0, kernel = 0;
+};
+struct Layer {
+  int fd = -1;
+  pid_t pid = 0;
+  bool ready = false;
+  vector<string> headers; // as in #include
+};
+
+static constexpr int max_layers = 10, first_fd = 64;
+static struct {
+  string objdir = "gccplus.o", out = "a.out";
+  unsigned jobs = std::max(1u, std::thread::hardware_concurrency());
+  bool verbose = false, once = false, fresh = false, stop = false;
+  vector<string> flags, libs, sources, dirs;
+  string gcc = "g++";
+  vector<File> files;
+  vector<Layer> layers;
+  vector<vector<string>> groups; // headers of the layers
+  std::set<string> bad;          // headers that do not compile alone
+  std::unordered_map<string, Text> texts;
+  std::unordered_map<string, std::set<string>> graph; // who includes what
+  unsigned graph_state = 1, round = 1;
+  std::unordered_set<string> words;                   // in the shared headers
+  vector<string> link;
+  bool exact = false, optimised = false, relink = false;
+  int listener = -1; // a new call stops work in the background
+  int fds[max_layers][2];
+  pid_t root = 0;
+  int claims_fd = -1;
+  uint64_t *claims = nullptr;
+  size_t slots = 0;
+  string say; // for the client
+} g;
+
+static void stamp(const char *what) {
+  static const bool on = getenv("GCCPLUS_TIMES");
+  if (on && g.verbose) g.say += format("at %.4f server: %s\n", fmod(now(), 1000), what);
+}
+static string object(size_t i, const char *ext = ".o") { return g.objdir + "/" + std::to_string(i) + ext; }
+
+// Each build looks at a file once, at its start. So an edit during a build counts for the next one.
+static uint64_t key_of(const string &path, Text &t) {
+  if (t.round == g.round) return t.key;
+  t.round = g.round;
+  struct stat s;
+  if (stat(path.c_str(), &s)) return t.size = -1, t.key = 1;
+  if (t.size == s.st_size && t.inode == s.st_ino && t.time.tv_sec == s.st_mtim.tv_sec && t.time.tv_nsec == s.st_mtim.tv_nsec) return t.key;
+  string text;
+  read_file(path, text);
+  t = {s.st_mtim, s.st_size, s.st_ino, hash(without_comments(text)), g.round};
+  return t.key;
+}
+static uint64_t key_of(const string &path) { return key_of(path, g.texts[path]); }
+
+// Everything that these include, directly or not, and these.
+static std::set<string> closure(const vector<string> &from) {
+  std::set<string> all;
+  vector<string> todo = from;
+  while (!todo.empty()) {
+    string f = std::move(todo.back());
+    todo.pop_back();
+    if (!all.insert(f).second) continue;
+    if (auto it = g.graph.find(f); it != g.graph.end())
+      for (auto &h : it->second) if (!all.count(h)) todo.push_back(h);
+  }
+  return all;
+}
+
+// The words of a shell command as `g++ -###` prints it.
+static vector<string> words_of(string_view line) {
+  vector<string> r;
+  string w;
+  bool quoted = false, any = false;
+  for (size_t i = 0; i < line.size(); ++i) {
+    char c = line[i];
+    if (c == '\\' && i + 1 < line.size()) w += line[++i], any = true;
+    else if (c == '"') quoted = !quoted, any = true;
+    else if (c == ' ' && !quoted) { if (any) r.push_back(w); w.clear(), any = false; }
+    else w += c, any = true;
+  }
+  if (any) r.push_back(w);
+  return r;
+}
+static vector<string> command_with(const vector<string> &cmd, const char *program) {
+  string out;
+  run(cmd, &out);
+  for (size_t at = 0; at < out.size();) {
+    size_t e = std::min(out.find('\n', at), out.size());
+    if (string_view line(out.data() + at, e - at); line.starts_with(" ")) {
+      vector<string> w = words_of(line);
+      if (!w.empty() && fs::path(w[0]).filename() == program) return w;
+    }
+    at = e + 1;
+  }
+  return {};
+}
+
+struct Include { string name; bool angle; };
+// What a text includes outside of any #if, and which macros it changes before that.
+static vector<Include> includes_of(const string &text, vector<string> *macros = nullptr) {
+  vector<Include> r;
+  size_t last = 0;
+  int depth = 0;
+  vector<std::pair<size_t, string>> changed;
+  const string s = without_comments(text);
+  for (size_t at = 0; at < s.size();) {
+    size_t e = std::min(s.find('\n', at), s.size());
+    string_view l(s.data() + at, e - at);
+    size_t p = l.find_first_not_of(" \t");
+    if (p != l.npos && l[p] == '#') {
+      l.remove_prefix(p + 1);
+      l.remove_prefix(std::min(l.find_first_not_of(" \t"), l.size()));
+      if (l.starts_with("if")) ++depth;
+      else if (l.starts_with("endif")) --depth;
+      else if (l.starts_with("include")) {
+        last = at;
+        if (size_t q = l.find_first_of("\"<"); q != l.npos && depth == 0) {
+          size_t f = l.find(l[q] == '"' ? '"' : '>', q + 1);
+          if (f != l.npos) r.push_back({string(l.substr(q + 1, f - q - 1)), l[q] == '<'});
+        }
+      } else if (l.starts_with("define") || l.starts_with("undef")) {
+        l.remove_prefix(l.find_first_of(" \t") == l.npos ? l.size() : l.find_first_of(" \t"));
+        l.remove_prefix(std::min(l.find_first_not_of(" \t"), l.size()));
+        size_t n = 0;
+        while (n < l.size() && (isalnum((unsigned char)l[n]) || l[n] == '_')) ++n;
+        changed.push_back({at, string(l.substr(0, n))});
+      }
+    }
+    at = e + 1;
+  }
+  if (macros) for (auto &[at, m] : changed) if (at < last) macros->push_back(m);
+  return r;
+}
+static bool guarded(const string &text) {
+  if (text.find("#pragma once") != text.npos) return true;
+  const string s = without_comments(text);
+  size_t p = s.find('#');
+  if (p == s.npos) return false;
+  p = s.find_first_not_of(" \t", p + 1);
+  return p != s.npos && (!s.compare(p, 6, "ifndef") || !s.compare(p, 4, "if !"));
+}
+
+// The headers that at least two files include, in groups of one layer each: first those of the system.
+static void choose_headers() {
+  struct Use { unsigned count = 0; size_t order = 0; bool system = false; };
+  std::map<string, Use> uses;
+  size_t order = 0;
+  std::unordered_map<string, string> resolved;
+  for (auto &f : g.files) {
+    string text;
+    read_file(f.path, text);
+    f.size = text.size();
+    std::set<string> seen;
+    for (auto &i : includes_of(text)) {
+      string path, spelled = i.angle ? "<" + i.name + ">" : "\"" + i.name + "\"";
+      if (!i.angle)
+        if (string p = (fs::path(f.path).parent_path() / i.name).string(); !access(p.c_str(), R_OK)) path = fs::absolute(p).lexically_normal().string(), spelled = "\"" + path + "\"";
+      string found = path;
+      for (auto &d : g.dirs) {
+        if (!found.empty() && found != path) break;
+        string p = d + "/" + i.name;
+        if (access(p.c_str(), R_OK)) continue;
+        string whole = fs::absolute(p).lexically_normal().string();
+        if (path.empty() || whole == path) { found = whole, spelled = i.angle ? "<" + i.name + ">" : "\"" + i.name + "\""; break; }
+      }
+      if (found.empty() && !i.angle) continue;
+      if (!found.empty()) {
+        auto [it, added] = resolved.try_emplace(found, spelled);
+        if (added) { string h; if (!read_file(found, h) || !guarded(h)) it->second = ""; }
+        if (it->second.empty()) continue;
+        spelled = it->second;
+      }
+      if (!seen.insert(spelled).second || g.bad.count(spelled)) continue;
+      Use &u = uses[spelled];
+      if (!u.count++) u.order = order++;
+      u.system = found.empty();
+    }
+  }
+  vector<std::pair<string, Use>> all(uses.begin(), uses.end());
+  std::erase_if(all, [](auto &u) { return u.second.count < 2; });
+  std::sort(all.begin(), all.end(), [](auto &a, auto &b) {
+    if (a.second.system != b.second.system) return a.second.system;
+    return a.second.count != b.second.count ? a.second.count > b.second.count : a.second.order < b.second.order;
+  });
+  g.groups.clear();
+  vector<string> system, own;
+  for (auto &[h, u] : all) (u.system ? system : own).push_back(h);
+  if (!system.empty()) g.groups.push_back(system);
+  const size_t parts = std::min<size_t>(own.size(), 5);
+  for (size_t k = 0; k < parts; ++k) g.groups.emplace_back(own.begin() + own.size() * k / parts, own.begin() + own.size() * (k + 1) / parts);
+}
+
+// Absolute, so that a header has one name however it is included.
+static const string &whole_path(const string &p) {
+  static std::unordered_map<string, string> known;
+  auto [it, added] = known.try_emplace(p);
+  if (added) it->second = fs::absolute(p).lexically_normal().string();
+  return it->second;
+}
+static void read_notes(const string &path, vector<string> *direct = nullptr, const string &self = "") {
+  string text;
+  if (!read_file(path, text)) return;
+  for (size_t at = 0; at < text.size();) {
+    size_t tab = text.find('\t', at), e = text.find('\n', at);
+    if (tab == text.npos || e == text.npos) break;
+    const string from = whole_path(text.substr(at, tab - at)), to = whole_path(text.substr(tab + 1, e - tab - 1));
+    if (direct && from == self) direct->push_back(to);
+    if (g.graph[from].insert(to).second) ++g.graph_state;
+    at = e + 1;
+  }
+}
+
+static bool ask(int layer, const vector<string> &fields) {
+  string m;
+  for (auto &f : fields) m += f, m += '\0';
+  return send(g.fds[layer][0], m.data(), m.size(), MSG_NOSIGNAL) >= 0;
+}
+static bool hear(int layer, string &m, int wait = -1) {
+  pollfd p{g.fds[layer][0], POLLIN, 0};
+  if (poll(&p, 1, wait) <= 0) return false;
+  char room[8192];
+  ssize_t n = recv(g.fds[layer][0], room, sizeof room, 0);
+  if (n <= 0) return false;
+  m.assign(room, n - 1);
+  return true;
+}
+
+static void drop_layers(size_t from) {
+  for (size_t k = g.layers.size(); k-- > from;) {
+    const pid_t p = k ? g.layers[k].pid : g.root;
+    if (p && !kill(p, SIGKILL)) {
+      if (k == 0) waitpid(p, nullptr, 0);
+      else for (string m; hear(k - 1, m, 5000) && m != "X " + std::to_string(p);) {}
+    }
+    if (k == 0) g.root = 0;
+    for (string m; hear(k, m, 0);) {}
+  }
+  if (from < g.layers.size()) g.layers.resize(from);
+}
+
+// Waits for the answer of a new layer: process and number of errors. The layer can end instead.
+static int layer_ready(int k) {
+  for (string m;;) {
+    pollfd both[2] = {{g.fds[k][0], POLLIN, 0}, {g.fds[k ? k - 1 : 0][0], POLLIN, 0}};
+    poll(both, k ? 2 : 1, 200);
+    if (both[0].revents && hear(k, m, 0)) {
+      int errors = 0, pid = 0;
+      if (sscanf(m.c_str(), "R %d %d", &errors, &pid) == 2) {
+        g.layers[k].pid = pid, g.layers[k].ready = true;
+        return errors;
+      }
+      continue;
+    }
+    if (waitpid(g.root, nullptr, WNOHANG) == g.root) { g.root = 0; return -1; }
+    if (k && both[1].revents && hear(k - 1, m, 0) && m[0] == 'X') return -1; // it ended, as after a missing header
+  }
+}
+
+static bool start_root() {
+  string text;
+  for (int i = 0; i <= max_layers; ++i) text += "#pragma GCC gccplus_step\n";
+  const string main_file = g.objdir + "/gccplus-main.cc";
+  write_file(main_file, text);
+  vector<string> cmd = {g.gcc};
+  cmd.insert(cmd.end(), g.flags.begin(), g.flags.end());
+  for (const char *a : {"-w", "-S", "-o", "/dev/null", "-###", "--param", "ggc-min-heapsize=16000000"}) cmd.push_back(a);
+  if (std::find(g.flags.begin(), g.flags.end(), "-Wall") != g.flags.end()) std::erase(cmd, "-w");
+  cmd.push_back(main_file);
+  vector<string> cc1 = command_with(cmd, "cc1plus");
+  if (cc1.empty()) { g.say += "gccplus: cannot run " + g.gcc + "\n"; return false; }
+  cc1.push_back("-quiet");
+  if (const char *c = getenv("GCCPLUS_CC1")) cc1[0] = c;
+  g.root = fork();
+  if (g.root == 0) {
+    for (int k = 0; k < max_layers; ++k) dup2(g.fds[k][1], first_fd + k);
+    fcntl(g.claims_fd, F_SETFD, 0);
+    setenv("GCCPLUS_FD", std::to_string(first_fd).c_str(), 1);
+    setenv("GCCPLUS_CLAIMS", format("%d %zu", g.claims_fd, g.slots).c_str(), 1);
+    int log = open((g.objdir + "/layers.log").c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0644);
+    dup2(log, 1), dup2(log, 2);
+    vector<char *> a;
+    for (auto &s : cc1) a.push_back(const_cast<char *>(s.c_str()));
+    a.push_back(nullptr);
+    execv(a[0], a.data());
+    _exit(127);
+  }
+  g.layers.assign(1, {});
+  if (layer_ready(0)) { g.say += "gccplus: this cc1plus cannot stay in memory\n"; return false; }
+  return true;
+}
+
+static bool load(const vector<string> &headers) {
+  const int k = g.layers.size();
+  string text;
+  for (auto &h : headers) text += "#include " + h + "\n";
+  const string list = format("%s/layer%d.h", g.objdir.c_str(), k), notes = format("%s/layer%d.notes", g.objdir.c_str(), k);
+  write_file(list, text), unlink(notes.c_str());
+  g.layers.push_back({});
+  g.layers[k].headers = headers;
+  ask(k - 1, {"L", list, notes});
+  if (layer_ready(k) == 0) return read_notes(notes), true;
+  drop_layers(k);
+  return false;
+}
+// Loads a group of headers. If they do not compile, finds the ones to leave out.
+static void load_some(const vector<string> &headers) {
+  if (headers.empty() || g.layers.size() >= max_layers) return;
+  if (load(headers)) return;
+  if (headers.size() == 1) { g.bad.insert(headers[0]); return; }
+  // Without layers to spare, tests the halves and then loads all that is left as one.
+  vector<string> good;
+  auto test = [&](auto &self, vector<string> part) -> void {
+    vector<string> both = good;
+    both.insert(both.end(), part.begin(), part.end());
+    if (load(both)) { drop_layers(g.layers.size() - 1), good = both; return; }
+    if (part.size() == 1) { g.bad.insert(part[0]); return; }
+    self(self, {part.begin(), part.begin() + part.size() / 2}), self(self, {part.begin() + part.size() / 2, part.end()});
+  };
+  test(test, {headers.begin(), headers.begin() + headers.size() / 2}), test(test, {headers.begin() + headers.size() / 2, headers.end()});
+  if (!good.empty()) load(good);
+}
+static void load_layers() {
+  if (g.layers.empty() && !start_root()) return;
+  g.words.clear();
+  while (g.layers.size() <= g.groups.size() && g.layers.size() < max_layers) {
+    const size_t k = g.layers.size();
+    double t = now();
+    load_some(g.groups[k - 1]);
+    if (g.verbose) g.say += format("layer %zu: %zu headers, %.2f s\n", k, g.groups[k - 1].size(), now() - t);
+    if (g.layers.size() == k) g.groups.erase(g.groups.begin() + k - 1); // nothing of it is left
+    else g.groups[k - 1] = g.layers[k].headers;
+  }
+}
+
+// The macro changes and includes of a file, in order, also those inside of #if. By text, as the file may never have compiled.
+struct Directive { char kind; string name; }; // 'm' a macro, 'q' and 'a' an include with quotes and with angles
+struct Scan { uint64_t key = 0; vector<Directive> all; std::unordered_set<string> words; };
+static const Scan &scan(const string &path) {
+  static std::unordered_map<string, Scan> known;
+  Scan &r = known[path];
+  const uint64_t key = key_of(path);
+  if (r.key == key) return r;
+  r = {key, {}, {}};
+  string text;
+  read_file(path, text);
+  const string s = without_comments(text);
+  auto word_at = [&](size_t &i) {
+    size_t b = i;
+    while (i < s.size() && (isalnum((unsigned char)s[i]) || s[i] == '_')) ++i;
+    return s.substr(b, i - b);
+  };
+  for (size_t i = 0; i < s.size();) {
+    if (string w = word_at(i); !w.empty()) r.words.insert(std::move(w)); else ++i;
+  }
+  for (size_t at = 0; at < s.size(); at = std::min(s.find('\n', at), s.size()) + 1) {
+    size_t i = s.find_first_not_of(" \t", at);
+    if (i == s.npos) break;
+    if (s[i] != '#') continue;
+    i = s.find_first_not_of(" \t", i + 1);
+    if (i == s.npos) break;
+    const string w = word_at(i);
+    i = std::min(s.find_first_not_of(" \t", i), s.size());
+    if (w == "define" || w == "undef") r.all.push_back({'m', word_at(i)});
+    else if (w.starts_with("include") && i < s.size() && (s[i] == '"' || s[i] == '<'))
+      if (size_t e = s.find(s[i] == '"' ? '"' : '>', i + 1); e != s.npos) r.all.push_back({s[i] == '"' ? 'q' : 'a', s.substr(i + 1, e - i - 1)});
+  }
+  return r;
+}
+static string find_header(const Directive &d, const string &from) {
+  if (d.kind == 'q')
+    if (string p = (fs::path(from).parent_path() / d.name).string(); !access(p.c_str(), R_OK)) return whole_path(p);
+  for (auto &dir : g.dirs)
+    if (string p = dir + "/" + d.name; !access(p.c_str(), R_OK)) return whole_path(p);
+  return "";
+}
+// Adds a header and all that it includes. Those of the system have no path here and stay names.
+static void add_headers(const Directive &d, const string &from, std::set<string> &own, std::set<string> &system) {
+  const string p = find_header(d, from);
+  if (p.empty()) { system.insert(d.name); return; }
+  if (!own.insert(p).second) return;
+  for (auto &i : scan(p).all) if (i.kind != 'm') add_headers(i, p, own, system);
+}
+
+// Shared headers were read before the file. That is wrong if the file changes a macro and later includes one of them for the
+// first time that mentions it.
+static bool misfit(const File &f) {
+  const auto &all = scan(f.path).all;
+  size_t last = all.size();
+  while (last && all[last - 1].kind == 'm') --last;
+  if (std::none_of(all.begin(), all.begin() + last, [](auto &d) { return d.kind == 'm'; })) return false;
+  std::set<string> shared, own, system;
+  for (size_t k = 1; k < g.layers.size(); ++k)
+    for (auto &h : closure({whole_path(format("%s/layer%zu.h", g.objdir.c_str(), k))})) shared.insert(h);
+  if (g.words.empty())
+    for (auto &h : shared) if (h.starts_with("/usr/") || h.find("/include/c++/") != h.npos || h.find("/lib/gcc/") != h.npos)
+      for (auto &w : scan(h).words) g.words.insert(w);
+  std::set<string> changed;
+  for (size_t i = 0; i < last; ++i) {
+    if (all[i].kind == 'm') { changed.insert(all[i].name); continue; }
+    std::set<string> before = own, before_system = system;
+    add_headers(all[i], f.path, own, system);
+    if (changed.empty()) continue;
+    for (auto &h : own) if (!before.count(h) && shared.count(h))
+      for (auto &m : changed) if (scan(h).words.count(m)) return true;
+    if (system.size() > before_system.size())
+      for (auto &m : changed) if (g.words.count(m)) return true;
+  }
+  return false;
+}
+
+static bool compile_plain(size_t i, string &log) {
+  File &f = g.files[i];
+  const string deps = object(i, ".d");
+  vector<string> cmd = {g.gcc};
+  cmd.insert(cmd.end(), g.flags.begin(), g.flags.end());
+  for (string a : {string("-c"), string("-MD"), string("-MF"), deps, string("-o"), object(i, ".new.o"), f.path}) cmd.push_back(a);
+  if (run(cmd, &log)) return false;
+  string text;
+  read_file(deps, text);
+  f.notes.clear(), f.needs_of = 0;
+  for (size_t at = text.find(':') + 1; at < text.size();) {
+    at = text.find_first_not_of(" \\\n", at);
+    if (at == text.npos) break;
+    size_t e = std::min(text.find_first_of(" \n", at), text.size());
+    f.notes.push_back(whole_path(text.substr(at, e - at))), at = e;
+  }
+  return !rename(object(i, ".new.o").c_str(), object(i).c_str());
+}
+
+static uint64_t key_of_headers(File &f) {
+  if (f.needs_of != g.graph_state) {
+    f.needs.clear();
+    for (auto &p : closure(f.notes)) if (!p.starts_with("/usr/")) key_of(p), f.needs.push_back(&g.texts[p]);
+    f.needs_of = g.graph_state;
+  }
+  uint64_t h = 1;
+  for (Text *t : f.needs) h = (h ^ t->key) * 0x100000001b3, h ^= h >> 31;
+  return h;
+}
+
+static uint64_t key_with_headers(File &f) { return hash("source", key_of(f.path) ^ key_of_headers(f) * 31); }
+
+// Gives back what these files emit. The next file that needs it claims it.
+static constexpr uint64_t since_edit = 0x800000; // see resident.cc
+static void leave_claims(const vector<size_t> &files) {
+  std::unordered_set<uint64_t> all;
+  for (size_t i : files) {
+    all.insert((i + 1) | since_edit);
+    if (!g.files[i].keep) all.insert(i + 1);
+  }
+  for (size_t k = 0; k < g.slots; ++k)
+    if (uint64_t c = g.claims[k]; (c & 0xffffff) && all.count(c & 0xffffff)) g.claims[k] = c & ~uint64_t(0xffffff);
+}
+
+// Makes the object from before an edit into one that has only its functions from headers. The new object has all the others,
+// so their symbols become undefined here, and the start-up code goes.
+static bool make_base(size_t i) {
+  string o;
+  if (!read_file(object(i), o) || o.size() < sizeof(Elf64_Ehdr)) return false;
+  auto *e = reinterpret_cast<Elf64_Ehdr *>(o.data());
+  auto *s = reinterpret_cast<Elf64_Shdr *>(o.data() + e->e_shoff);
+  if (!e->e_shnum) return false; // more than 65,279 sections
+  const char *names = o.data() + s[e->e_shstrndx].sh_offset;
+  vector<char> dead(e->e_shnum);
+  for (int k = 1; k < e->e_shnum; ++k) {
+    if (s[k].sh_flags & SHF_GROUP) continue;
+    dead[k] = true;
+    string_view n = names + s[k].sh_name;
+    if (s[k].sh_type == SHT_INIT_ARRAY || s[k].sh_type == SHT_FINI_ARRAY || n.starts_with(".ctors") || n.starts_with(".dtors")) s[k].sh_type = SHT_PROGBITS, s[k].sh_flags = SHF_EXCLUDE;
+  }
+  for (int k = 1; k < e->e_shnum; ++k) {
+    if (s[k].sh_type == SHT_SYMTAB_SHNDX) return false;
+    if (s[k].sh_type != SHT_SYMTAB) continue;
+    auto *y = reinterpret_cast<Elf64_Sym *>(o.data() + s[k].sh_offset);
+    for (size_t n = s[k].sh_info; n < s[k].sh_size / sizeof *y; ++n)
+      if (y[n].st_shndx == SHN_COMMON || (y[n].st_shndx != SHN_UNDEF && y[n].st_shndx < e->e_shnum && dead[y[n].st_shndx]))
+        y[n].st_shndx = SHN_UNDEF, y[n].st_value = y[n].st_size = 0, y[n].st_info = ELF64_ST_INFO(ELF64_ST_BIND(y[n].st_info), STT_NOTYPE);
+  }
+  return write_file(object(i, ".base.o"), o);
+}
+
+// Where a text differs from the old one, as "line:column-line:column;" from the first new character to after the last.
+// Empty if function mode would not do.
+static string find_edits(const string &old_text, const string &new_text) {
+  const string olds = without_comments(old_text), news = without_comments(new_text);
+  auto lines = [](const string &s) {
+    vector<string_view> r;
+    for (size_t at = 0; at < s.size();) {
+      size_t e = std::min(s.find('\n', at), s.size());
+      r.emplace_back(s.data() + at, e - at), at = e + 1;
+    }
+    return r;
+  };
+  const vector<string_view> a = lines(olds), b = lines(news), raw = lines(new_text);
+  size_t p = 0, s = 0;
+  while (p < a.size() && p < b.size() && a[p] == b[p]) ++p;
+  while (s < a.size() - p && s < b.size() - p && a[a.size() - 1 - s] == b[b.size() - 1 - s]) ++s;
+  const size_t n = a.size() - p - s, m = b.size() - p - s;
+  struct Hunk { size_t a0, a1, b0, b1; };
+  vector<Hunk> hunks;
+  if (n * m > 4000000 || !n || !m) hunks.push_back({p, p + n, p, p + m});
+  else {
+    vector<unsigned> best((n + 1) * (m + 1)); // longest common subsequence
+    auto at = [&](size_t i, size_t j) -> unsigned & { return best[i * (m + 1) + j]; };
+    for (size_t i = n; i-- > 0;)
+      for (size_t j = m; j-- > 0;) at(i, j) = a[p + i] == b[p + j] ? at(i + 1, j + 1) + 1 : std::max(at(i + 1, j), at(i, j + 1));
+    for (size_t i = 0, j = 0; i < n || j < m;) {
+      if (i < n && j < m && a[p + i] == b[p + j]) { ++i, ++j; continue; }
+      Hunk h{p + i, 0, p + j, 0};
+      while ((i < n || j < m) && !(i < n && j < m && a[p + i] == b[p + j])) {
+        if (j == m || (i < n && at(i + 1, j) >= at(i, j + 1))) ++i; else ++j;
+      }
+      h.a1 = p + i, h.b1 = p + j, hunks.push_back(h);
+    }
+  }
+  if (hunks.size() > 12) return "";
+  // Directives need the whole file. So does a change in how the braces nest.
+  auto directive = [](const vector<string_view> &l, size_t from, size_t to) {
+    for (size_t i = from; i < to; ++i) {
+      size_t c = l[i].find_first_not_of(" \t");
+      if ((c != string_view::npos && l[i][c] == '#') || l[i].ends_with('\\')) return true;
+    }
+    return from > 0 && l[from - 1].ends_with('\\');
+  };
+  auto nesting = [](const vector<string_view> &l, size_t from, size_t to) {
+    int depth = 0, least = 0;
+    for (size_t i = from; i < to; ++i)
+      for (size_t c = 0; c < l[i].size(); ++c) {
+        char x = l[i][c];
+        if (x == '"' || (x == '\'' && !(c && isalnum((unsigned char)l[i][c - 1])))) {
+          for (++c; c < l[i].size() && l[i][c] != x; ++c) if (l[i][c] == '\\') ++c;
+        } else if (x == '{') ++depth;
+        else if (x == '}') least = std::min(least, --depth);
+      }
+    return std::pair(least, depth);
+  };
+  string r;
+  for (auto &h : hunks) {
+    if (directive(a, h.a0, h.a1) || directive(b, h.b0, h.b1)) return "";
+    auto x = nesting(a, h.a0, h.a1), y = nesting(b, h.b0, h.b1);
+    if (x != y && (x != std::pair(0, 0) || y != std::pair(0, 0))) return "";
+    size_t l1 = h.b0, c1 = 0, l2 = h.b1, c2 = 0;
+    if (h.a0 < h.a1 && h.b0 < h.b1 && raw[h.b0] == b[h.b0] && raw[h.b1 - 1] == b[h.b1 - 1]) {
+      string_view f = a[h.a0], g1 = b[h.b0], e = a[h.a1 - 1], g2 = b[h.b1 - 1];
+      while (c1 < f.size() && c1 < g1.size() && f[c1] == g1[c1]) ++c1;
+      size_t back = 0, most = std::min(e.size() - (h.a1 - h.a0 == 1 ? c1 : 0), g2.size() - (h.b1 - h.b0 == 1 ? c1 : 0));
+      while (back < most && e[e.size() - 1 - back] == g2[g2.size() - 1 - back]) ++back;
+      l2 = h.b1 - 1, c2 = g2.size() - back;
+      if (g1.substr(0, c1).find('\t') != string_view::npos || g2.find('\t') != string_view::npos) l1 = h.b0, c1 = 0, l2 = h.b1, c2 = 0;
+    }
+    r += format("%zu:%zu-%zu:%zu;", l1 + 1, c1 + 1, l2 + 1, c2 + 1);
+  }
+  return r;
+}
+
+// The names that an object defines, one in each line. A local one that is there twice does not count.
+static void names_in(const string &path, string &names) {
+  string o;
+  if (!read_file(path, o) || o.size() < sizeof(Elf64_Ehdr)) return;
+  auto *e = reinterpret_cast<const Elf64_Ehdr *>(o.data());
+  auto *s = reinterpret_cast<const Elf64_Shdr *>(o.data() + e->e_shoff);
+  for (int i = 0; i < e->e_shnum; ++i) {
+    if (s[i].sh_type != SHT_SYMTAB) continue;
+    auto *y = reinterpret_cast<const Elf64_Sym *>(o.data() + s[i].sh_offset);
+    const char *text = o.data() + s[s[i].sh_link].sh_offset;
+    std::unordered_map<string_view, int> locals;
+    for (size_t k = 0; k < s[i].sh_info; ++k) ++locals[text + y[k].st_name];
+    for (size_t k = 1; k < s[i].sh_size / sizeof *y; ++k)
+      if (y[k].st_shndx != SHN_UNDEF && y[k].st_shndx < SHN_LORESERVE && y[k].st_name && ELF64_ST_TYPE(y[k].st_info) != STT_SECTION && (k >= s[i].sh_info || locals[text + y[k].st_name] == 1))
+        names += text + y[k].st_name, names += '\n';
+  }
+}
+
+// N.old.o: the object from before the edits. Its local names get public ones too, for the new code, and each function
+// that has new code starts with a jump to that.
+static bool make_old(size_t i, const std::set<string> &changed) {
+  string o;
+  if (!read_file(object(i), o) || o.size() < sizeof(Elf64_Ehdr)) return false;
+  auto sections = [&] { return reinterpret_cast<Elf64_Shdr *>(o.data() + reinterpret_cast<Elf64_Ehdr *>(o.data())->e_shoff); };
+  const int count = reinterpret_cast<Elf64_Ehdr *>(o.data())->e_shnum;
+  int table = 0;
+  for (int k = 1; k < count; ++k) {
+    if (sections()[k].sh_type == SHT_SYMTAB_SHNDX) return false;
+    if (sections()[k].sh_type == SHT_SYMTAB) table = k;
+  }
+  if (!count || !table) return false;
+  const Elf64_Shdr st = sections()[table], ss = sections()[st.sh_link];
+  vector<Elf64_Sym> y(st.sh_size / sizeof(Elf64_Sym));
+  memcpy(y.data(), o.data() + st.sh_offset, st.sh_size);
+  string text = o.substr(ss.sh_offset, ss.sh_size);
+  std::unordered_map<string, int> locals;
+  for (size_t k = 1; k < st.sh_info; ++k) ++locals[text.c_str() + y[k].st_name];
+  std::map<int, vector<Elf64_Rela>> more;
+  size_t done = 0;
+  const size_t before = y.size();
+  auto add = [&](const string &name, Elf64_Sym s) { s.st_name = text.size(), text += name, text += '\0', y.push_back(s); };
+  for (size_t k = 1; k < before; ++k) {
+    const Elf64_Sym s = y[k];
+    const int type = ELF64_ST_TYPE(s.st_info);
+    if (s.st_shndx == SHN_UNDEF || s.st_shndx >= SHN_LORESERVE || !s.st_name || (type != STT_FUNC && type != STT_OBJECT && type != STT_TLS)) continue;
+    const string name = text.c_str() + s.st_name;
+    if (k < st.sh_info && locals[name] == 1) {
+      Elf64_Sym a = s;
+      a.st_info = ELF64_ST_INFO(STB_GLOBAL, type), a.st_other = STV_HIDDEN;
+      add(name + ".gp" + std::to_string(i), a);
+    }
+    if (type != STT_FUNC || !changed.count(name)) continue;
+    if (s.st_size < 5) return false;
+    ++done;
+    Elf64_Sym u{};
+    u.st_info = ELF64_ST_INFO(STB_GLOBAL, STT_NOTYPE), u.st_other = STV_HIDDEN;
+    add(name + ".gp" + std::to_string(i) + "n", u);
+    o[sections()[s.st_shndx].sh_offset + s.st_value] = char(0xe9);
+    more[s.st_shndx].push_back({s.st_value + 1, ELF64_R_INFO(y.size() - 1, R_X86_64_PLT32), -4});
+  }
+  if (done != changed.size()) return false;
+  auto put = [&](int k, const void *data, size_t size) {
+    o.resize((o.size() + 15) & ~size_t(15));
+    sections()[k].sh_offset = o.size(), sections()[k].sh_size = size;
+    o.append(static_cast<const char *>(data), size);
+  };
+  for (auto &[section, added] : more) {
+    int k = 1;
+    while (k < count && !(sections()[k].sh_type == SHT_RELA && int(sections()[k].sh_info) == section)) ++k;
+    if (k == count) return false;
+    vector<Elf64_Rela> all(sections()[k].sh_size / sizeof(Elf64_Rela));
+    memcpy(all.data(), o.data() + sections()[k].sh_offset, sections()[k].sh_size);
+    std::set<uint64_t> starts;
+    for (auto &r : added) starts.insert(r.r_offset - 1);
+    std::erase_if(all, [&](auto &r) { auto it = starts.upper_bound(r.r_offset); return it != starts.begin() && r.r_offset < *--it + 5; });
+    all.insert(all.end(), added.begin(), added.end());
+    std::sort(all.begin(), all.end(), [](auto &p, auto &q) { return p.r_offset < q.r_offset; });
+    put(k, all.data(), all.size() * sizeof all[0]);
+  }
+  put(table, y.data(), y.size() * sizeof y[0]);
+  put(st.sh_link, text.data(), text.size());
+  return write_file(object(i, ".old.o"), o);
+}
+
+// The compiler names the functions that it made in function mode.
+static bool finish_part(size_t i, string &log) {
+  std::set<string> changed;
+  string rest;
+  const string mark = "gccplus: new code: ";
+  for (size_t at = 0; at < log.size();) {
+    size_t e = std::min(log.find('\n', at), log.size());
+    if (!log.compare(at, mark.size(), mark)) changed.insert(log.substr(at + mark.size(), e - at - mark.size()));
+    else rest += log.substr(at, e + 1 - at);
+    at = e + 1;
+  }
+  log = rest;
+  return !changed.empty() && make_old(i, changed);
+}
+
+static bool compile(vector<size_t> todo, bool whole = false, bool background = false) {
+  std::sort(todo.begin(), todo.end(), [](size_t a, size_t b) { return g.files[a].size > g.files[b].size; });
+  for (size_t i : todo) {
+    File &f = g.files[i];
+    const bool only_source = !whole && !g.optimised && f.built && !f.plain && f.headers == key_of_headers(f);
+    f.edits.clear();
+    if (only_source && !g.exact && !background) {
+      read_file(f.path, f.reads);
+      f.edits = find_edits(f.text, f.reads);
+    }
+    f.try_part = !f.edits.empty();
+    f.keep = only_source;
+    if (f.try_part) {
+      if (string names; access(object(i, ".names").c_str(), R_OK)) {
+        names_in(object(i), names);
+        if (f.base) names_in(object(i, ".base.o"), names);
+        write_file(object(i, ".names"), names);
+      }
+    } else if (f.keep) f.keep = f.base || (f.base = make_base(i));
+  }
+  leave_claims(todo);
+  if (todo.size() == 1) stamp("asks");
+  const int k = int(g.layers.size()) - 1;
+  vector<size_t> plain;
+  size_t next = 0, running = 0;
+  bool ok = true;
+  bool stopped = false;
+  auto done = [&](size_t i) {
+    File &f = g.files[i];
+    f.key = key_with_headers(f), f.headers = key_of_headers(f), f.built = true;
+    // Saved while it compiled: nobody knows which text the compiler read, so the next build makes all of it again.
+    if (string text; !read_file(f.path, text) || text != f.reads) f.built = f.base = f.part = false, f.key = 0, f.keep = f.try_part = false;
+    if (f.try_part) {
+      if (g.verbose) g.say += "only functions of " + f.path + "\n";
+      f.part = true;
+      return;
+    }
+    if (!f.keep) f.base = false;
+    f.part = false, f.text = std::move(f.reads), f.reads.clear();
+    unlink(object(i, ".names").c_str());
+  };
+  while (next < todo.size() || running) {
+    while (next < todo.size() && running < g.jobs) {
+      size_t i = todo[next++];
+      File &f = g.files[i];
+      f.built = false, f.start = now();
+      static unsigned number = 0;
+      f.made = object(i, format(".new%u.o", ++number).c_str()); // a compiler that was stopped can still write to its own
+      if (!f.try_part) read_file(f.path, f.reads);
+      if (k < 0 || f.plain || (f.plain = misfit(f))) { plain.push_back(i); continue; }
+      if (!ask(k, {f.try_part ? "F" : f.keep ? "K" : "C", std::to_string(i), f.path, f.made, object(i, ".log"), object(i, ".notes"), f.try_part ? f.edits : "", object(i, ".names")})) { plain.push_back(i); continue; }
+      ++running;
+    }
+    if (!running) break;
+    string m;
+    if (background) {
+      pollfd both[2] = {{g.fds[k][0], POLLIN, 0}, {g.listener, POLLIN, 0}};
+      poll(both, 2, -1);
+      if (both[1].revents && !stopped) stopped = true, ask(k, {"Z"});
+      if (!both[0].revents) continue;
+    }
+    if (!hear(k, m, 60000)) { g.say += "gccplus: the compiler process does not answer\n"; drop_layers(0); return false; }
+    size_t i;
+    int status;
+    long user, kernel, faults;
+    if (sscanf(m.c_str(), "D %zu %d %ld %ld %ld", &i, &status, &user, &kernel, &faults) != 5) continue;
+    --running;
+    if (todo.size() == 1) stamp("compiler ended");
+    File &f = g.files[i];
+    f.time = now() - f.start, f.user = user * 1e-6, f.kernel = kernel * 1e-6;
+    string log;
+    read_file(object(i, ".log"), log);
+    if (f.try_part && (status || !finish_part(i, log))) { // the next larger way
+      unlink(f.made.c_str());
+      if (g.verbose) g.say += log;
+      f.try_part = false, f.keep = f.base || (f.base = make_base(i));
+      if (!f.keep) leave_claims({i});
+      todo.push_back(i);
+      continue;
+    }
+    if (status) { unlink(f.made.c_str()), plain.push_back(i); continue; }
+    f.notes.clear(), f.needs_of = 0;
+    read_notes(object(i, ".notes"), &f.notes, whole_path(f.path));
+    rename(f.made.c_str(), object(i, f.try_part ? ".part.o" : ".o").c_str());
+    g.say += log;
+    done(i);
+  }
+  if (background && (stopped || !plain.empty())) return false;
+  // Without shared headers: to be sure of an error, and for files that do not fit them. What the first try claimed is free.
+  for (size_t i : plain) g.files[i].keep = g.files[i].try_part = false;
+  if (!plain.empty()) leave_claims(plain);
+  std::atomic<size_t> at = 0;
+  vector<string> logs(plain.size());
+  vector<char> good(plain.size());
+  vector<std::thread> all;
+  for (unsigned t = 0; t < std::min<size_t>(g.jobs, plain.size()); ++t)
+    all.emplace_back([&] { for (size_t n; (n = at++) < plain.size();) good[n] = compile_plain(plain[n], logs[n]); });
+  for (auto &t : all) t.join();
+  for (size_t n = 0; n < plain.size(); ++n) {
+    File &f = g.files[plain[n]];
+    g.say += logs[n];
+    if (!good[n]) { ok = false; continue; }
+    if (g.verbose && f.plain) g.say += "a macro of the shared headers changes in " + f.path + "\n";
+    else if (g.verbose) {
+      string log;
+      read_file(object(plain[n], ".log"), log);
+      g.say += "without shared headers: " + f.path + "\n" + log.substr(0, 600) + "\n";
+    }
+    f.plain = true, f.keep = false;
+    done(plain[n]);
+  }
+  return ok;
+}
+
+static bool link_program(string &log, bool plain_names = false) {
+  if (g.link.empty()) {
+    vector<string> cmd = {g.gcc};
+    cmd.insert(cmd.end(), g.flags.begin(), g.flags.end());
+    for (const char *a : {"-###", "-fuse-ld=mold", "-o", "GCCPLUS_OUT", "GCCPLUS_OBJECTS.o"}) cmd.push_back(a);
+    cmd.insert(cmd.end(), g.libs.begin(), g.libs.end());
+    vector<string> found = command_with(cmd, "collect2");
+    if (found.empty()) { log = "gccplus: g++ names no linker\n"; return false; }
+    found[0] = "mold";
+    for (size_t i = 0; i < found.size(); ++i) {
+      if (found[i] == "-plugin") { ++i; continue; }
+      if (found[i].starts_with("-plugin-opt") || found[i] == "-fuse-ld=mold") continue;
+      g.link.push_back(found[i]);
+    }
+  }
+  vector<string> cmd;
+   for (auto &a : g.link) {
+    if (a == "GCCPLUS_OUT") cmd.push_back(g.out + ".new");
+    else if (a == "GCCPLUS_OBJECTS.o") {
+      for (size_t i = 0; i < g.files.size(); ++i) {
+        if (g.files[i].part) cmd.push_back(object(i, ".part.o"));
+        cmd.push_back(object(i, g.files[i].part ? ".old.o" : ".o"));
+      }
+      for (size_t i = 0; i < g.files.size(); ++i) if (g.files[i].base) cmd.push_back(object(i, ".base.o")); // last, so that new code wins
+    }
+    else cmd.push_back(a);
+  }
+  if (!plain_names) cmd.push_back("--no-demangle"); // see users_of_missing
+  if (run(cmd, &log)) return false;
+  return !rename((g.out + ".new").c_str(), g.out.c_str());
+}
+
+// The names that an object uses without defining them.
+static void undefined_in(const string &path, const std::set<string> &wanted, std::set<string> &found) {
+  string o;
+  if (!read_file(path, o) || o.size() < sizeof(Elf64_Ehdr)) return;
+  auto *e = reinterpret_cast<const Elf64_Ehdr *>(o.data());
+  auto *s = reinterpret_cast<const Elf64_Shdr *>(o.data() + e->e_shoff);
+  for (int i = 0; i < e->e_shnum; ++i)
+    if (s[i].sh_type == SHT_SYMTAB)
+      for (size_t k = 0; k < s[i].sh_size / sizeof(Elf64_Sym); ++k) {
+        auto &y = reinterpret_cast<const Elf64_Sym *>(o.data() + s[i].sh_offset)[k];
+        if (y.st_shndx == SHN_UNDEF && y.st_name)
+          if (string n = o.data() + s[s[i].sh_link].sh_offset + y.st_name; wanted.count(n)) found.insert(n);
+      }
+}
+// After an edit a file can lack a function that others took from it. One of those files compiles again and claims it.
+static vector<size_t> users_of_missing(const string &log) {
+  std::set<string> missing;
+  for (size_t at = 0; (at = log.find("undefined symbol: ", at)) != log.npos;) {
+    at += 18;
+    size_t e = log.find('\n', at);
+    missing.insert(log.substr(at, e - at));
+  }
+  vector<size_t> r;
+  for (size_t i = 0; i < g.files.size() && !missing.empty(); ++i) {
+    if (g.files[i].plain) continue;
+    std::set<string> found;
+    undefined_in(object(i), missing, found);
+    if (g.files[i].base) undefined_in(object(i, ".base.o"), missing, found);
+    if (found.empty()) continue;
+    r.push_back(i);
+    for (auto &n : found) missing.erase(n);
+  }
+  return r;
+}
+
+static bool build() {
+  const double start = now();
+  ++g.round;
+  for (auto &[p, t] : g.texts) key_of(p, t);
+  stamp("build");
+  if (g.files.empty()) {
+    for (auto &s : g.sources) g.files.push_back({}), g.files.back().path = s;
+    choose_headers();
+    load_layers();
+  }
+  // Layers with a changed header load again.
+  size_t stale = g.layers.size();
+  static std::unordered_map<string, uint64_t> loaded;
+  for (size_t k = 1; k < g.layers.size() && stale == g.layers.size(); ++k)
+    for (auto &h : closure({whole_path(format("%s/layer%zu.h", g.objdir.c_str(), k))})) {
+      if (h.starts_with("/usr/")) continue;
+      auto [it, added] = loaded.try_emplace(h, key_of(h));
+      if (!added && it->second != key_of(h)) stale = std::min(stale, k);
+    }
+  if (stale < g.layers.size()) {
+    drop_layers(stale), load_layers();
+    for (auto &[h, k] : loaded) k = key_of(h);
+  }
+  const double layers = now();
+  vector<size_t> todo;
+  for (size_t i = 0; i < g.files.size(); ++i)
+    if (!g.files[i].built || g.files[i].key != key_with_headers(g.files[i])) todo.push_back(i);
+  const bool linked = !access(g.out.c_str(), X_OK);
+  if (todo.empty() && linked && !g.relink) return true;
+  if (!todo.empty() && !compile(todo)) return false;
+  const double compiled = now();
+  stamp("links");
+  string log;
+  bool ok = link_program(log);
+  for (int round = 0; !ok && round < 8; ++round) {
+    vector<size_t> more = users_of_missing(log);
+    if (more.empty()) break;
+    if (g.verbose) g.say += format("%zu files compile again for functions that are missing\n", more.size());
+    if (!compile(more, true)) return false;
+    log.clear(), ok = link_program(log);
+  }
+  if (!ok) log.clear(), link_program(log, true);
+  stamp("linked");
+  if (ok) g.relink = false;
+  g.say += log;
+  if (g.verbose) {
+    double user = 0, kernel = 0;
+    size_t plain = 0;
+    for (size_t i : todo) user += g.files[i].user, kernel += g.files[i].kernel, plain += g.files[i].plain;
+    g.say += format("%zu files (%zu without shared headers): layers %.2f s, compile %.2f s (%.1f + %.1f s CPU), link %.2f s, all %.2f s\n", todo.size(), plain,
+                    layers - start, compiled - layers, user, kernel, now() - compiled, now() - start);
+  }
+  return ok;
+}
+
+// After the answer: compiles files as a whole that have only new functions, for line numbers and the next edits. A new call
+// stops it.
+static void refresh() {
+  ++g.round;
+  for (auto &[p, t] : g.texts) key_of(p, t);
+  for (auto &f : g.files) key_of_headers(f); // ready for the next call
+  for (size_t i = 0; i < g.files.size(); ++i) {
+    File &f = g.files[i];
+    if (!f.part) continue;
+    pollfd p{g.listener, POLLIN, 0};
+    if (poll(&p, 1, 0) > 0) return;
+    if (f.key != key_with_headers(f)) continue;
+    if (compile({i}, false, true)) g.relink = true;
+    else if (f.key) f.built = true; // the parts are still there
+  }
+}
+
+static void parse(const vector<string> &args) {
+  size_t i = 0;
+  for (; i < args.size() && args[i] != "--"; ++i) {
+    const string &a = args[i];
+    if (a == "-o" && i + 1 < args.size()) g.out = args[++i];
+    else if (a == "-objdir" && i + 1 < args.size()) g.objdir = args[++i];
+    else if (a == "-j" && i + 1 < args.size()) g.jobs = std::max(1, atoi(args[++i].c_str()));
+    else if (a == "-v") g.verbose = true;
+    else if (a == "-once") g.once = true;
+    else if (a == "-fresh") g.fresh = true;
+    else if (a == "-stop") g.stop = true;
+    else if (a == "-exact") g.exact = true;
+    else fprintf(stderr, "gccplus: unknown option %s\n", a.c_str()), exit(2);
+  }
+  for (++i; i < args.size(); ++i) {
+    const string &a = args[i];
+    const bool pair = a == "-I" || a == "-D" || a == "-U" || a == "-isystem" || a == "-iquote" || a == "-include" || a == "--param" || a == "-x";
+    if (pair && i + 1 < args.size()) {
+      if (a == "-I" || a == "-iquote") g.dirs.push_back(args[i + 1]);
+      g.flags.push_back(a), g.flags.push_back(args[++i]);
+    } else if (a[0] != '-' && ends_with_any(a, {".cc", ".cpp", ".cxx", ".C", ".c++"})) g.sources.push_back(a);
+    else if (a.starts_with("-l") || a.starts_with("-L") || a.starts_with("-Wl,") || a[0] != '-') g.libs.push_back(a);
+    else {
+      if (a.starts_with("-I")) g.dirs.push_back(a.substr(2));
+      if (a.starts_with("-O") && a != "-O0") g.optimised = true;
+      g.flags.push_back(a);
+    }
+  }
+}
+
+static bool send_all(int fd, string_view s) {
+  while (!s.empty()) {
+    ssize_t n = send(fd, s.data(), s.size(), MSG_NOSIGNAL);
+    if (n <= 0) return false;
+    s.remove_prefix(n);
+  }
+  return true;
+}
+static string receive_all(int fd) {
+  string r;
+  char room[65536];
+  for (ssize_t n; (n = recv(fd, room, sizeof room, 0)) > 0;) r.append(room, n);
+  return r;
+}
+static void prepare() {
+  g.slots = 1 << 20;
+  g.claims_fd = memfd_create("claims", MFD_CLOEXEC);
+  if (ftruncate(g.claims_fd, g.slots * 8)) perror("gccplus"), exit(1);
+  g.claims = static_cast<uint64_t *>(mmap(nullptr, g.slots * 8, PROT_READ | PROT_WRITE, MAP_SHARED, g.claims_fd, 0));
+  for (auto &f : g.fds) if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, f)) perror("gccplus"), exit(1);
+}
+
+int main(int argc, char **argv) {
+  signal(SIGPIPE, SIG_IGN);
+  if (const char *c = getenv("GCCPLUS_CXX")) g.gcc = c;
+  vector<string> args(argv + 1, argv + argc);
+  parse(args);
+  if (!g.stop && g.sources.empty()) return fprintf(stderr, "usage: gccplus [-j N] [-o app] [-objdir DIR] [-v] [-once] [-fresh] [-exact] -- <g++ flags> a.cc b.cc ... [libraries]\n"), 2;
+  fs::create_directories(g.objdir);
+  if (g.once) {
+    prepare();
+    bool ok = build();
+    fputs(g.say.c_str(), stderr);
+    drop_layers(0);
+    return !ok;
+  }
+  // The call without -v and -fresh: a server for other flags or files has to end.
+  string call;
+  for (auto &a : args) if (a != "-v" && a != "-fresh") call += a, call += '\0';
+  sockaddr_un where{AF_UNIX, {}};
+  const string name = g.objdir + "/server";
+  if (name.size() >= sizeof where.sun_path) return fprintf(stderr, "gccplus: the name of the object directory is too long\n"), 2;
+  strcpy(where.sun_path, name.c_str());
+  auto request = [&](char kind) -> int { // 0 or 1 is the result of a build, -1 without a server
+    int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (connect(s, reinterpret_cast<sockaddr *>(&where), sizeof where)) return close(s), -1;
+    send_all(s, string(1, kind) + (g.verbose ? 'v' : '-') + call), shutdown(s, SHUT_WR);
+    string r = receive_all(s);
+    close(s);
+    if (r.empty() || r[0] == '?') return -1;
+    fwrite(r.data() + 1, 1, r.size() - 1, stderr);
+    return r[0] == '0' ? 0 : 1;
+  };
+  if (g.stop) return request('s'), 0;
+  if (g.fresh) request('s');
+  if (int r = request('b'); r >= 0) return r;
+  unlink(name.c_str());
+  int l = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (bind(l, reinterpret_cast<sockaddr *>(&where), sizeof where) || listen(l, 8)) return perror("gccplus"), 1;
+  if (pid_t p = fork(); p > 0) return close(l), std::max(0, request('b'));
+  setsid();
+  int null = open("/dev/null", O_RDWR), log = open((g.objdir + "/server.log").c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0644);
+  dup2(null, 0), dup2(log, 1), dup2(log, 2);
+  prepare();
+  g.listener = l;
+  for (;;) {
+    int c = accept4(l, nullptr, nullptr, SOCK_CLOEXEC);
+    if (c < 0) continue;
+    string r = receive_all(c);
+    if (r.size() < 2) { close(c); continue; }
+    if (r[0] == 's' || r.substr(2) != call) {
+      drop_layers(0), unlink(name.c_str()), send_all(c, "?"), close(c);
+      return 0;
+    }
+    g.verbose = r[1] == 'v', g.say.clear();
+    bool ok = build();
+    send_all(c, (ok ? "0" : "1") + g.say), close(c);
+    if (ok) refresh();
+  }
+}

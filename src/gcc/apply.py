@@ -1,0 +1,293 @@
+"""Adds the hooks of resident.cc to a GCC 16.2 source tree. Usage: apply.py TREE"""
+import pathlib, shutil, sys
+tree, here = pathlib.Path(sys.argv[1]), pathlib.Path(__file__).parent
+
+
+def edit(name, *pairs):
+    path = tree / name
+    text = path.read_text(encoding='utf-8', errors='surrogateescape')
+    for old, new in pairs:
+        if text.count(old) != 1:
+            sys.exit(f'{name}: {text.count(old)} matches of {old[:70]!r}')
+        text = text.replace(old, new)
+    with open(path, 'w', newline='\n', encoding='utf-8', errors='surrogateescape') as f:
+        f.write(text)
+
+
+for f in ('resident.cc', 'resident.h'):
+    shutil.copy(here / f, tree / 'gcc/cp' / f)
+edit('gcc/cp/Make-lang.in', ('\tcp/reflect.o cp/rtti.o \\\n', '\tcp/reflect.o cp/resident.o cp/rtti.o \\\n'))
+edit('gcc/cp/parser.cc',
+     ('/* The parser.  */\nstatic cp_parser *cp_parser_new (cp_lexer *);\n',
+      '#include "resident.h"\n\n/* The parser.  */\nstatic cp_parser *cp_parser_new (cp_lexer *);\nstatic cp_lexer *cp_lexer_fill (cp_lexer *);\n'),
+     ('  cp_token token;\n\n  /* It\'s possible that parsing the first pragma will load a PCH file,',
+      '  cp_token token;\n\n  resident_init ();\n\n  /* It\'s possible that parsing the first pragma will load a PCH file,'),
+     ('  cp_token *tok = lexer->buffer->quick_push (token);\n\n  uintptr_t filter = 0;\n  if (modules_p ())\n    filter = module_token_cdtor (parse_in, filter);\n',
+      '  lexer->buffer->quick_push (token);\n'),
+     ('  the_parser = cp_parser_new (lexer);\n\n  unsigned raw_data_tokens = 0;',
+      '''  the_parser = cp_parser_new (lexer);
+  return cp_lexer_fill (lexer);
+}
+
+/* Read tokens after the first one, up to the end of the file or of a layer.  */
+
+static cp_lexer *
+cp_lexer_fill (cp_lexer *lexer)
+{
+  cp_token *tok = &lexer->buffer->last ();
+  uintptr_t filter = 0;
+  if (modules_p ())
+    filter = module_token_cdtor (parse_in, filter);
+
+  unsigned raw_data_tokens = 0;'''),
+     ('''      if (tok->type == CPP_PRAGMA_EOL)
+	cp_lexer_handle_early_pragma (lexer);
+
+      tok = vec_safe_push (lexer->buffer, cp_token ());
+''', '''      if (tok->type == CPP_PRAGMA_EOL)
+	cp_lexer_handle_early_pragma (lexer);
+
+      tok = vec_safe_push (lexer->buffer, cp_token ());
+      if (resident_at_step)
+	{
+	  tok->type = CPP_EOF;
+	  tok->keyword = RID_MAX;
+	  tok->location = tok[-1].location;
+	  break;
+	}
+'''),
+     ('''      if (token->type == CPP_EOF)
+	break;
+
+      if (modules_p ())
+	{
+	  /* Top-level module''', '''      if (token->type == CPP_EOF)
+	{
+	  if (!resident_step ())
+	    break;
+	  /* Later code can still refer to the old tokens.  */
+	  override_libcpp_locations = false;
+	  cp_lexer *lexer = parser->lexer;
+	  lexer->buffer = NULL;
+	  lexer->next_token = lexer->last_token = NULL;
+	  vec_alloc (lexer->buffer, CP_LEXER_BUFFER_SIZE);
+	  cp_lexer_get_preprocessor_token (C_LEX_STRING_NO_JOIN,
+					   lexer->buffer->quick_push (cp_token ()));
+	  cp_lexer_fill (lexer);
+	  continue;
+	}
+
+      if (modules_p ())
+	{
+	  /* Top-level module'''))
+edit('gcc/toplev.cc',
+     ('      asm_out_file = NULL;\n    }\n', '      asm_out_file = NULL;\n    }\n  if (compiled_hook)\n    compiled_hook ();\n'),
+     ('static void\nfinalize ()\n', '/* Called when all code is written.  */\nvoid (*compiled_hook) (void);\n\nstatic void\nfinalize ()\n'))
+edit('gcc/cgraphunit.cc',
+     ('static void\nanalyze_functions (bool first_time)\n{',
+      '/* Whether another file of the program emits a function that this one uses.  */\nbool (*symtab_elsewhere_hook) (symtab_node *);\n\nstatic void\nanalyze_functions (bool first_time)\n{'),
+     ('		if (edge->callee->definition\n		    && (!DECL_EXTERNAL (edge->callee->decl)\n',
+      '		if (!(symtab_elsewhere_hook && symtab_elsewhere_hook (edge->callee))\n		    && edge->callee->definition\n		    && (!DECL_EXTERNAL (edge->callee->decl)\n'),
+     ('	    if (ref->referred->definition\n		&& (!DECL_EXTERNAL (ref->referred->decl)\n',
+      '	    if (!(symtab_elsewhere_hook && symtab_elsewhere_hook (ref->referred))\n		&& ref->referred->definition\n		&& (!DECL_EXTERNAL (ref->referred->decl)\n'))
+edit('libcpp/files.cc',
+     ('search_path_head (cpp_reader *pfile, const char *fname, int angle_brackets,\n\t\t  enum include_type type, bool suppress_diagnostic)\n{\n',
+      'search_path_head (cpp_reader *pfile, const char *fname, int angle_brackets,\n\t\t  enum include_type type, bool suppress_diagnostic)\n{\n  /* Set below.  */\n  extern void (*cpp_included_hook) (const char *from, const char *to);\n'),
+     ('bool\n_cpp_stack_include (cpp_reader *pfile,', '''/* Called for each #include, also if the file is not read again.  */
+void (*cpp_included_hook) (const char *from, const char *to);
+
+/* Whether FILE was read before under another path and has nothing new.  */
+static bool
+known_by_other_path (cpp_reader *pfile, _cpp_file *file, bool import)
+{
+  if (file->stack_count || file->err_no || !file->st.st_ino)
+    return false;
+  for (_cpp_file *f = pfile->all_files; f; f = f->next_file)
+    if (f != file && f->stack_count && f->st.st_ino == file->st.st_ino
+	&& f->st.st_dev == file->st.st_dev)
+      return is_known_idempotent_file (pfile, f, import);
+  return false;
+}
+
+bool\n_cpp_stack_include (cpp_reader *pfile,'''),
+     ('  if (type == IT_DEFAULT && file == NULL)\n    return false;\n',
+      '  if (type == IT_DEFAULT && file == NULL)\n    return false;\n  if (cpp_included_hook && file && file->path && pfile->buffer && pfile->buffer->file)\n    cpp_included_hook (pfile->buffer->file->path, file->path);\n'
+      '  if (cpp_included_hook && file && type != IT_CMDLINE && known_by_other_path (pfile, file, type == IT_IMPORT))\n    return false;\n'),
+     ('  if (IS_ABSOLUTE_PATH (fname) || *fname == \'\\0\')\n    return &pfile->no_search_path;\n\n  /* pfile->buffer is NULL when',
+      '  if (IS_ABSOLUTE_PATH (fname) || *fname == \'\\0\'\n      || (cpp_included_hook && type == IT_CMDLINE))\n    return &pfile->no_search_path;\n\n  /* pfile->buffer is NULL when'))
+edit('gcc/cp/pt.cc',
+     ('#include "gcc-rich-location.h"\n', '#include "gcc-rich-location.h"\n#include "resident.h"\n'),
+     ('	  bool complete = tinst_complete_p (tinst);\n', '	  bool complete = tinst_complete_p (tinst) || resident_skip (tinst->maybe_get_node ());\n'))
+edit('gcc/cp/optimize.cc', ('static tree\ncdtor_comdat_group (', 'extern tree cdtor_comdat_group (tree, tree);\n\ntree\ncdtor_comdat_group ('))
+edit('gcc/cp/decl2.cc',
+     ('/* This routine is called at the end of compilation.\n',
+      '''/* The work of c_parse_final_cleanups that is the same for every file with these headers.  A layer does it once for its
+   functions.  Members of classes that are no templates keep their linkage open, as it can depend on where the key method
+   is.  */
+
+void
+resident_prepare_functions (void)
+{
+  static unsigned ready = 0;
+  symtab_node *node;
+  /* The virtual tables that no key method decides about, which instantiates the functions in them.  */
+  at_eof = 1;
+  auto_vec<tree> consteval_vtables;
+  for (bool again = true; again;)
+    {
+      again = false;
+      tree t;
+      for (unsigned i = keyed_classes->length (); keyed_classes->iterate (--i, &t);)
+	if ((CLASSTYPE_TEMPLATE_INSTANTIATION (t) ? !CLASSTYPE_EXPLICIT_INSTANTIATION (t)
+	     : !CLASSTYPE_KEY_METHOD (t) && !CLASSTYPE_INTERFACE_KNOWN (t))
+	    && maybe_emit_vtables (t, consteval_vtables))
+	  {
+	    again = true;
+	    keyed_classes->unordered_remove (i);
+	  }
+      if (again)
+	instantiate_pending_templates (0);
+    }
+  gcc_assert (consteval_vtables.is_empty ());
+  symtab->process_same_body_aliases ();
+  symtab->cpp_implicit_aliases_done = false; /* more can follow */
+  FOR_EACH_SYMBOL (node)
+    if (!is_a <varpool_node *> (node) || !DECL_HARD_REGISTER (node->decl))
+      DECL_ASSEMBLER_NAME (node->decl);
+  at_eof = 1;
+  for (; ready < vec_safe_length (deferred_fns); ready++)
+    {
+      tree decl = (*deferred_fns)[ready];
+      if (!DECL_SAVED_TREE (decl) || !DECL_INITIAL (decl))
+	continue;
+      if (!DECL_INTERFACE_KNOWN (decl) && !DECL_TEMPLOID_INSTANTIATION (decl))
+	continue;
+      import_export_decl (decl);
+      cgraph_node *n = cgraph_node::get_create (decl);
+      if (DECL_NOT_REALLY_EXTERN (decl) && DECL_COMDAT (decl) && n->definition && decl_needed_p (decl))
+	{
+	  if (n->cpp_implicit_alias)
+	    n = n->get_alias_target ();
+	  n->call_for_symbol_thunks_and_aliases (clear_decl_external, NULL, true);
+	  if (n->same_comdat_group)
+	    for (cgraph_node *next = dyn_cast<cgraph_node *> (n->same_comdat_group);
+		 next && next != n; next = dyn_cast<cgraph_node *> (next->same_comdat_group))
+	      next->call_for_symbol_thunks_and_aliases (clear_decl_external, NULL, true);
+	}
+    }
+  at_eof = 2;
+  process_and_check_pending_immediate_escalating_fns ();
+  at_eof = 0;
+}
+
+/* This routine is called at the end of compilation.
+'''),
+     ('	      if (node->cpp_implicit_alias)\n		node = node->get_alias_target ();\n\n	      node->call_for_symbol_thunks_and_aliases (clear_decl_external,\n							NULL, true);\n',
+      '	      if (node->cpp_implicit_alias)\n		node = node->get_alias_target ();\n\n	      if (!DECL_EXTERNAL (decl) && !DECL_EXTERNAL (node->decl) && node->definition)\n		continue; /* done in resident_prepare_functions */\n	      node->call_for_symbol_thunks_and_aliases (clear_decl_external,\n							NULL, true);\n'))
+edit('gcc/cp/decl2.cc',
+     ('#include "gcc-rich-location.h"\n', '#include "gcc-rich-location.h"\n#include "resident.h"\n'),
+     ('      if (tree vars = prune_vars_needing_no_initialization (&static_aggregates))\n', '      resident_filter_init (&static_aggregates);\n      if (tree vars = prune_vars_needing_no_initialization (&static_aggregates))\n'),
+     ('  tree vars = prune_vars_needing_no_initialization (&tls_aggregates);\n', '  resident_filter_init (&tls_aggregates);\n  tree vars = prune_vars_needing_no_initialization (&tls_aggregates);\n'))
+edit('gcc/cgraphunit.cc',
+     ('bool (*symtab_elsewhere_hook) (symtab_node *);\n', 'bool (*symtab_elsewhere_hook) (symtab_node *);\n/* Called before the first analysis.  */\nvoid (*symtab_prepare_hook) (void);\n'),
+     ('  /* Analysis adds static variables that in turn adds references to new functions.\n', '  if (first_time && symtab_prepare_hook)\n    symtab_prepare_hook ();\n\n  /* Analysis adds static variables that in turn adds references to new functions.\n'))
+edit('gcc/cp/parser.cc',
+     ('/* Parse an init-declarator.\n', '''/* In function mode, at the start of the body of a function outside of any class: skips the body if it has not changed.  The
+   object from before the edit has the code.  Returns false if the function has to compile, and sets *EDITED if because of
+   an edit.  */
+
+static bool
+cp_parser_skip_old_body (cp_parser *parser, cp_decl_specifier_seq *specs,
+			 cp_declarator *declarator, tree attributes, tree *decl, bool *edited)
+{
+  if (!resident_function_mode || !resident_in_main (cp_lexer_peek_token (parser->lexer)->location)
+      || processing_template_decl || parser->num_template_parameter_lists
+      || processing_specialization || processing_explicit_instantiation
+      || !at_namespace_scope_p ()
+      || decl_spec_seq_has_spec_p (specs, ds_constexpr)
+      || decl_spec_seq_has_spec_p (specs, ds_consteval)
+      || decl_spec_seq_has_spec_p (specs, ds_inline)
+      || (specs->type && TYPE_P (specs->type) && type_uses_auto (specs->type))
+      || lookup_attribute ("always_inline", attributes)
+      || cp_parser_uncommitted_to_tentative_parse_p (parser))
+    return false;
+  cp_lexer *lexer = parser->lexer;
+  const location_t from = cp_lexer_peek_token (lexer)->location;
+  cp_lexer_save_tokens (lexer);
+  bool good = true;
+  if (cp_lexer_next_token_is (lexer, CPP_COLON))
+    do
+      {
+	cp_lexer_consume_token (lexer);
+	while (cp_lexer_next_token_is_not (lexer, CPP_OPEN_PAREN)
+	       && cp_lexer_next_token_is_not (lexer, CPP_OPEN_BRACE)
+	       && cp_lexer_next_token_is_not (lexer, CPP_SEMICOLON)
+	       && cp_lexer_next_token_is_not (lexer, CPP_EOF))
+	  cp_lexer_consume_token (lexer);
+	if (cp_lexer_next_token_is (lexer, CPP_OPEN_PAREN))
+	  {
+	    cp_lexer_consume_token (lexer);
+	    good = cp_parser_skip_to_closing_parenthesis (parser, false, false, true) == 1;
+	  }
+	else if (cp_lexer_next_token_is (lexer, CPP_OPEN_BRACE))
+	  {
+	    cp_lexer_consume_token (lexer);
+	    good = cp_parser_skip_to_closing_brace (parser);
+	    if (good)
+	      cp_lexer_consume_token (lexer);
+	  }
+	else
+	  good = false;
+	if (good && cp_lexer_next_token_is (lexer, CPP_ELLIPSIS))
+	  cp_lexer_consume_token (lexer);
+      }
+    while (good && cp_lexer_next_token_is (lexer, CPP_COMMA));
+  good = good && cp_lexer_next_token_is (lexer, CPP_OPEN_BRACE);
+  location_t to = from;
+  if (good)
+    {
+      cp_lexer_consume_token (lexer);
+      good = cp_parser_skip_to_closing_brace (parser);
+      to = cp_lexer_peek_token (lexer)->location;
+    }
+  if (!good || (*edited = resident_body_changed (from, to)))
+    {
+      cp_lexer_rollback_tokens (lexer);
+      return false;
+    }
+  cp_lexer_consume_token (lexer);
+  cp_lexer_commit_tokens (lexer);
+  *decl = error_mark_node;
+  cp_declarator *id = declarator;
+  while (id && id->kind != cdk_id)
+    id = id->declarator;
+  /* One with a qualified name has a declaration already.  */
+  if (id && !id->u.id.qualifying_scope)
+    {
+      tree pushed_scope = NULL_TREE;
+      *decl = start_decl (declarator, specs, SD_UNINITIALIZED, NULL_TREE, attributes, &pushed_scope);
+      if (*decl && *decl != error_mark_node)
+	{
+	  cp_finish_decl (*decl, NULL_TREE, false, NULL_TREE, 0);
+	  suppress_warning (*decl);
+	}
+      if (pushed_scope)
+	pop_scope (pushed_scope);
+    }
+  return true;
+}
+
+/* Parse an init-declarator.
+'''),
+     ('	  else\n	    decl =\n	      (cp_parser_function_definition_from_specifiers_and_declarator\n	       (parser, decl_specifiers, prefix_attributes, declarator));\n',
+      '''	  else if (bool edited = false;
+		   !cp_parser_skip_old_body (parser, decl_specifiers, declarator,
+					     prefix_attributes, &decl, &edited))
+	    {
+	      decl =
+		(cp_parser_function_definition_from_specifiers_and_declarator
+		 (parser, decl_specifiers, prefix_attributes, declarator));
+	      if (edited)
+		resident_edited (decl);
+	    }
+'''))
