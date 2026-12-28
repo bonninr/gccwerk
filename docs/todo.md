@@ -14,3 +14,6 @@ Performance comes first. These wait:
 - Header edits in constructors, destructors and templates compile whole files
 - Line numbers of header functions below an edit are old until the headers load again
 - Files could start to compile while headers still load
+- A comment in a header of RocksDB compiles 211 files
+- Kernel time is a quarter of the CPU time of a full build of RocksDB, for forks and page faults
+- The compiler with profile-guided optimisation needs a new build after each change of `resident.cc`. It saves 5 to 10 % of the CPU time of Jolt Physics

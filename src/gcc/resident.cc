@@ -485,6 +485,109 @@ at_step (cpp_reader *)
   resident_at_step = waiting || source_after_bodies;
 }
 
+/* While a layer loads, the process forks before a header.  The child goes on.  The parent waits: when a header has an
+   error, it goes on from here without that one, and otherwise the child ends it.  A fork takes about 10 ms, so that a
+   child loads headers for some time before the next one.  */
+static bool at_header, on_trial;
+static int header_number, trial_start;
+static timespec trial_time;
+static char *failed_headers;
+
+static void
+before_header (cpp_reader *)
+{
+  resident_at_step = at_header = waiting;
+}
+
+static void
+end_trial (void)
+{
+  if (!on_trial)
+    return;
+  on_trial = false;
+  const pid_t parent = getppid ();
+  prctl (PR_SET_PDEATHSIG, 0);
+  kill (parent, SIGUSR1);
+  while (getppid () == parent)
+    usleep (50);
+  /* The layer below is the parent now.  */
+  prctl (PR_SET_PDEATHSIG, SIGKILL);
+  if (getppid () == 1)
+    _exit (0);
+}
+
+static void say (const char *);
+
+/* The server has to know which process loads the layer now.  */
+static void
+say_loader (void)
+{
+  char text[32];
+  snprintf (text, sizeof text, "P %d", (int) getpid ());
+  say (text);
+}
+
+/* Ends a child whose last header has an error.  Its status says which one that is, counted from the fork.  */
+static void
+check_trial (void)
+{
+  if (!on_trial || !seen_error ())
+    return;
+  fflush (NULL);
+  _exit (MIN (header_number - trial_start, 255));
+}
+
+static void
+try_header (void)
+{
+  check_trial ();
+  timespec now;
+  clock_gettime (CLOCK_MONOTONIC, &now);
+  if (on_trial && header_number - trial_start < 250
+      && (now.tv_sec - trial_time.tv_sec) * 1000 + (now.tv_nsec - trial_time.tv_nsec) / 1000000 < 100)
+    {
+      header_number++;
+      return;
+    }
+  end_trial ();
+  for (;;)
+    {
+      fflush (NULL);
+      const pid_t p = fork ();
+      if (p <= 0)
+	{
+	  if (p == 0)
+	    {
+	      prctl (PR_SET_PDEATHSIG, SIGKILL);
+	      on_trial = true;
+	      trial_start = header_number;
+	      clock_gettime (CLOCK_MONOTONIC, &trial_time);
+	      say_loader ();
+	    }
+	  header_number++;
+	  return;
+	}
+      int status;
+      while (waitpid (p, &status, 0) < 0 && errno == EINTR)
+	;
+      say_loader ();
+      /* After a crash the header is not known.  The first one goes then, and the others get another try.  */
+      int failed = header_number + (WIFEXITED (status) && WEXITSTATUS (status) ? WEXITSTATUS (status) - 1 : 0);
+      char name[64];
+      for (;; failed++)
+	{
+	  snprintf (name, sizeof name, "GCCPLUS_SKIP_%d_%d", layer, failed);
+	  if (!cpp_defined (parse_in, (const unsigned char *) name, strlen (name)))
+	    break;
+	  if (failed > header_number + 1000)
+	    fatal_error (UNKNOWN_LOCATION, "the headers cannot load");
+	}
+      cpp_define (parse_in, name);
+      snprintf (name, sizeof name, " %d", failed);
+      failed_headers = concat (failed_headers ? failed_headers : "", name, NULL);
+    }
+}
+
 static void
 ignore (cpp_reader *)
 {
@@ -501,6 +604,7 @@ resident_init (void)
   unsetenv ("GCCPLUS_FD");
   prctl (PR_SET_PDEATHSIG, SIGKILL);
   c_register_pragma_with_early_handler ("GCC", "gccplus_step", ignore, at_step);
+  c_register_pragma_with_early_handler ("GCC", "gccplus_header", ignore, before_header);
   cpp_included_hook = note_include;
   compiled_hook = resident_finish;
   if (const char *table = getenv ("GCCPLUS_CLAIMS"))
@@ -902,6 +1006,12 @@ resident_step (void)
 	fatal_error (UNKNOWN_LOCATION, "cannot read %qs", path);
       return true;
     }
+  if (resident_at_step && at_header)
+    {
+      resident_at_step = at_header = false;
+      try_header ();
+      return true;
+    }
   if (!waiting || !resident_at_step)
     {
       if (phase[0])
@@ -914,6 +1024,8 @@ resident_step (void)
       return false;
     }
   resident_at_step = false;
+  check_trial ();
+  end_trial ();
   /* Templates that the headers use, so that no compiler has to do it.  */
   if (!seen_error ())
     {
@@ -923,7 +1035,8 @@ resident_step (void)
   fflush (NULL);
   write_notes ();
   char text[4200 * 4];
-  snprintf (text, sizeof text, "R %d %d", errorcount + sorrycount, (int) getpid ());
+  snprintf (text, sizeof text, "R %d %d%s", errorcount + sorrycount, (int) getpid (), failed_headers ? failed_headers : "");
+  prctl (PR_SET_CHILD_SUBREAPER, 1);
   say (text);
 
   if (__gcov_dump && __gcov_reset) /* a layer ends by a signal, and its forks start from zero */
@@ -963,7 +1076,7 @@ resident_step (void)
 		  compiler = true;
 		  break;
 		}
-	    if (!compiler)
+	    if (!compiler && !(WIFSIGNALED (status) && WTERMSIG (status) == SIGUSR1)) /* that is end_trial */
 	      {
 		snprintf (text, sizeof text, "X %d", (int) p);
 		say (text);
@@ -999,6 +1112,9 @@ resident_step (void)
 	      return true;
 	    }
 	  layer++;
+	  header_number = 0;
+	  failed_headers = NULL;
+	  say_loader ();
 	  notes_path = xstrdup (field[2]);
 	  notes_length = 0;
 	  if (!cpp_push_include (parse_in, xstrdup (field[1])))

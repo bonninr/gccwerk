@@ -23,6 +23,7 @@
 #include <map>
 #include <poll.h>
 #include <set>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <sys/file.h>
@@ -423,20 +424,34 @@ static void drop_layers(size_t from) {
 }
 
 // Waits for the answer of a new layer: process and number of errors. The layer can end instead.
-static int layer_ready(int k) {
+static int layer_ready(int k, vector<size_t> *without = nullptr) {
+  int errors = -1;
+  auto next = [&](int wait) { // a message of the layer; true when it is ready
+    string m;
+    if (!hear(k, m, wait)) return false;
+    int pid;
+    if (sscanf(m.c_str(), "P %d", &pid) == 1) g.layers[k].pid = pid; // the process that loads it now
+    if (sscanf(m.c_str(), "R %d %d", &errors, &pid) != 2) return false;
+    g.layers[k].pid = pid, g.layers[k].ready = true;
+    std::istringstream rest(m.substr(2));
+    size_t n;
+    for (rest >> n >> n; without && rest >> n;) without->push_back(n);
+    return true;
+  };
   for (string m;;) {
     pollfd both[2] = {{g.fds[k][0], POLLIN, 0}, {g.fds[k ? k - 1 : 0][0], POLLIN, 0}};
     poll(both, k ? 2 : 1, 200);
-    if (both[0].revents && hear(k, m, 0)) {
-      int errors = 0, pid = 0;
-      if (sscanf(m.c_str(), "R %d %d", &errors, &pid) == 2) {
-        g.layers[k].pid = pid, g.layers[k].ready = true;
-        return errors;
-      }
+    if (both[0].revents) {
+      if (next(0)) return errors;
       continue;
     }
     if (waitpid(g.root, nullptr, WNOHANG) == g.root) { g.root = 0; return -1; }
-    if (k && both[1].revents && hear(k - 1, m, 0) && m[0] == 'X') return -1; // it ended, as after a missing header
+    if (k && both[1].revents && hear(k - 1, m, 0) && m[0] == 'X') {
+      // It can also be an assembler whose compiler was stopped. What the layer said before counts first.
+      for (pollfd p{g.fds[k][0], POLLIN, 0}; poll(&p, 1, 0) > 0;)
+        if (next(0)) return errors;
+      if (m.substr(2) == std::to_string(g.layers[k].pid)) return -1; // as after a missing header
+    }
   }
 }
 
@@ -473,16 +488,16 @@ static bool start_root() {
   return true;
 }
 
-static bool load(const vector<string> &headers) {
+static bool load(const vector<string> &headers, vector<size_t> &without) {
   const int k = g.layers.size();
   string text;
-  for (auto &h : headers) text += "#include " + h + "\n";
+  for (size_t n = 0; n < headers.size(); ++n) text += format("#pragma GCC gccplus_header\n#ifndef GCCPLUS_SKIP_%d_%zu\n#include %s\n#endif\n", k, n, headers[n].c_str());
   const string list = format("%s/layer%d.h", g.objdir.c_str(), k), notes = format("%s/layer%d.notes", g.objdir.c_str(), k);
   write_file(list, text), unlink(notes.c_str());
   g.layers.push_back({});
   g.layers[k].headers = headers;
   ask(k - 1, {"L", list, notes});
-  if (layer_ready(k) == 0) return read_notes(notes), true;
+  if (layer_ready(k, &without) == 0) return read_notes(notes), true;
   drop_layers(k);
   return false;
 }
@@ -494,16 +509,23 @@ static vector<string> load_some(vector<string> headers) {
   while (!headers.empty() && g.layers.size() < max_layers) {
     std::error_code e;
     const size_t before = fs::file_size(log, e);
-    if (load(headers)) break;
+    vector<size_t> without; // the compiler went on without these
+    const bool good = load(headers, without);
     if (g.layers.empty()) break;
-    string text;
-    read_file(log, text);
-    std::set<size_t> lines;
-    for (size_t at = e ? 0 : before; (at = text.find(mark, at)) != text.npos;)
-      if (size_t n = strtoul(text.c_str() + (at += mark.size()), nullptr, 10); n && n <= headers.size()) lines.insert(n - 1);
-    if (lines.empty()) lines.insert(headers.size() - 1);
+    std::set<size_t> lines(without.begin(), without.end());
+    if (!good) { // an error that shows after the last header, as in a template
+      string text;
+      read_file(log, text);
+      for (size_t at = e ? 0 : before; (at = text.find(mark, at)) != text.npos;)
+        if (size_t n = strtoul(text.c_str() + (at += mark.size()), nullptr, 10); n && (n - 1) / 4 < headers.size()) lines.insert((n - 1) / 4);
+      if (lines.empty()) lines.insert(headers.size() - 1);
+    }
     for (size_t n : lines) failed.push_back(headers[n]);
     for (auto n = lines.rbegin(); n != lines.rend(); ++n) headers.erase(headers.begin() + *n);
+    if (!good) continue;
+    if (headers.empty()) drop_layers(g.layers.size() - 1);
+    else g.layers.back().headers = headers;
+    break;
   }
   return failed;
 }
