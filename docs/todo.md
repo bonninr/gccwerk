@@ -13,5 +13,4 @@ Performance comes first. These wait:
 - Functions with `always_inline`: record which files inline each, so that an edit compiles only those. Programs must run as fast as with plain GCC, so forced inlining stays
 - Header edits in constructors, destructors and templates compile whole files
 - Line numbers of header functions below an edit are old until the headers load again
-- Three files of Jolt Physics stop the compiler with an internal error in `analyze_functions` and compile with plain GCC instead
 - Files could start to compile while headers still load

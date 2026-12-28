@@ -469,6 +469,12 @@ emitted_elsewhere (symtab_node *symbol)
 	n->remove_from_same_comdat_group ();
       n->set_comdat_group (NULL);
       make_external (n->decl);
+      if (cgraph_node *thunk = dyn_cast<cgraph_node *> (n); thunk && thunk->thunk)
+	{
+	  /* Unlike a function without a body, a thunk would still count as defined here.  */
+	  thunk->reset ();
+	  thunk->thunk = false;
+	}
     }
   return true;
 }
