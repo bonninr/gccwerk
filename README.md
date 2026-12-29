@@ -91,13 +91,13 @@ gccwerk compiles any C++ version that GCC 16.2 does, because GCC still reads eve
 | Linux on | Package | State |
 |---|---|---|
 | x86-64 | glibc 2.28 or newer | Tested |
-| x86-64 | musl (Alpine) | Not tested yet |
-| arm64 | glibc 2.34 or newer | Not tested yet |
-| arm64 | musl (Alpine) | Not tested yet |
-| RISC-V, 64-bit | glibc 2.39 or newer | Not tested yet |
-| POWER8 and newer, little endian | glibc 2.39 or newer | Not tested yet |
-| IBM Z (z13 and newer) | glibc 2.39 or newer | Not tested yet |
-| LoongArch, 64-bit | glibc 2.39 or newer | Not tested yet |
+| x86-64 | musl (Alpine) | Tested |
+| arm64 | glibc 2.34 or newer | Tested |
+| arm64 | musl (Alpine) | Tested |
+| RISC-V, 64-bit | glibc 2.39 or newer | Tested in emulation |
+| POWER8 and newer, little endian | glibc 2.39 or newer | Tested in emulation |
+| IBM Z (z13 and newer) | glibc 2.39 or newer | Tested in emulation |
+| LoongArch, 64-bit | glibc 2.39 or newer | Tested in emulation |
 
 On Windows, gccwerk runs in WSL2, and on macOS in a virtual machine or a container.
 
