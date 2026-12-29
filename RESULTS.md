@@ -25,6 +25,36 @@ Intel Core i7-9700, 8 GB of memory, Ubuntu 24.04 in WSL2. GCC, FTLC and the edit
 | Bullet, header that few files use | 1.22 | 0.62 | **0.09** |
 | Bullet, header that all files use | 12.9 | 0.61 | **0.08** |
 
+## 44 threads
+
+Intel Xeon Gold 6152 with 44 threads available, Ubuntu 24.04. The time of GCC for RocksDB comes from the measurement with `-identical` below, with the same 337 files and `-fPIC`.
+
+| | GCC 16.2 | gccwerk |
+|---|---:|---:|
+| RocksDB 10.10.1, full build | 42.9 | **15.9** |
+| Jolt Physics, full build | 16.2 | **4.88** |
+| Jolt Physics, function edit | 2.99 | **0.30** |
+| Jolt Physics, header that few files use | 4.34 | **0.32** |
+| Jolt Physics, header that all files use | 16.1 | **2.27** |
+| Bullet, full build | 4.08 | **2.15** |
+| Bullet, function edit | 0.97 | **0.21** |
+| Bullet, header that few files use | 1.14 | **0.18** |
+| Bullet, header that all files use | 3.92 | **0.12** |
+
+With `-identical` (`bench/25-identical-projects.py`), all objects of these builds had the same bytes as those of GCC. The edits are the middle of several files, and full builds are single runs. These lists of files differ a little from those above for Jolt Physics and Bullet. This run came before the change that starts compilers ahead of the first edit.
+
+| | GCC 16.2 | gccwerk `-identical` |
+|---|---:|---:|
+| RocksDB 10.10.1, full build | 42.9 | **37.6** |
+| RocksDB, first edit of a file | 2.45 | **2.03** |
+| RocksDB, next edits of the file | 2.45 | **1.09** |
+| Jolt Physics, full build | 16.0 | **14.1** |
+| Jolt Physics, first edit of a file | 2.37 | **2.05** |
+| Jolt Physics, next edits of the file | 2.37 | **0.99** |
+| Bullet, full build | 2.4 | **2.1** |
+| Bullet, first edit of a file | **0.40** | 0.44 |
+| Bullet, next edits of the file | 0.40 | **0.22** |
+
 ## 20 threads
 
 Intel Xeon E5-2673 v4 with 20 threads available, 64 GB of memory. This run came before faster header loading and before the change that limits edits of inlined functions to the files that use them.
