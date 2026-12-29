@@ -5,7 +5,7 @@
   </picture>
 </p>
 
-# gccwerk: fast edits and builds for GCC
+# gccwerk: Ultrafast Builds for GCC
 
 [![GCC 16.2](https://img.shields.io/badge/GCC-16.2-262D3A?logo=gnu&logoColor=white)](https://gcc.gnu.org/)
 [![C++](https://img.shields.io/badge/C%2B%2B-98%20to%2026-00599C?logo=cplusplus&logoColor=white)](https://gcc.gnu.org/projects/cxx-status.html)
