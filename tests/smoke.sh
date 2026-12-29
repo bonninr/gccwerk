@@ -42,4 +42,19 @@ sed -i 's/n = 5/n = 7/' b.cc; b '0 3113xx' 'source edit'
 sed -i 's/return s + s/return s + "-" + s/' h.h; b '0 3113x-x' 'header edit' 'only functions of'
 sed -i 's/int r = /int r = zz + /' b.cc; b '1 3113x-x' error 'zz'
 sed -i 's/zz + //' b.cc; b '0 3113x-x' 'after the error'
+# Objects of -identical against those of g++
+P=${GCCPLUS_CXX:-$(dirname "$G")/../lib/gccwerk/bin/g++}; [ -x "$P" ] || P=g++
+same() { # name, flags
+  local n=$1 k=0 c f; shift
+  timeout "${LIMIT:-60}" "$G" -identical -v -objdir same.o -o same -- -std=c++20 -pthread "$@" a.cc b.cc > log 2>&1; c=$?
+  for f in a b; do "$P" -std=c++20 -pthread "$@" -c $f.cc -o plain.o && cmp plain.o same.o/$k.o >> log 2>&1 || c=9; k=$((k+1)); done
+  if [ $c = 0 ]; then echo "ok: identical, $n"; else bad=1; echo "WRONG: identical, $n"; head -c 3000 log; fi
+}
+for level in "-O0 -g" -O2; do
+  same "build $level" $level
+  for n in 1 2 3; do echo "int added_${level//[^0-9]/}_$n() { return $n; }" >> b.cc; same "edit $n $level" $level; done
+  grep -q '1 compilers wait' log || { bad=1; echo "WRONG: no compiler waits"; cat log; }
+  sed -i 's/T r{};/T r{}; r += T{};/' h.h; same "header edit $level" $level
+  "$G" -stop -objdir same.o -- a.cc > /dev/null 2>&1; rm -rf same.o
+done
 exit $bad

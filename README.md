@@ -69,6 +69,7 @@ Options for `gccplus` come before the `--`. Everything after it goes to GCC and 
 | `-objdir` | Object directory, `gccplus.o` by default |
 | `-j` | Number of jobs |
 | `-exact` | Compile whole files instead of single functions |
+| `-identical` | Objects with the same bytes as those of plain GCC 16.2. Edits stay faster, full builds take about as long as with GCC |
 | `-fresh` | Ignore earlier builds |
 | `-once` | Exit after one build |
 | `-stop` | End the server |

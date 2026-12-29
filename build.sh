@@ -62,7 +62,7 @@ fi
 
 common=(--enable-languages=c,c++ --disable-bootstrap --disable-multilib --enable-checking=release --disable-nls --disable-lto --disable-plugin
   --disable-libsanitizer --disable-libcc1 --disable-libvtv --disable-libitm --disable-libquadmath --disable-libquadmath-support --disable-fixincludes
-  --without-isl --without-zstd --with-pkgversion="gccwerk $version")
+  --without-isl --without-zstd)
 [ -n "$musl" ] || common+=(--enable-multiarch)
 case $cpu in
   ppc64le) common+=(--with-cpu=power8 --with-long-double-128) ;;
