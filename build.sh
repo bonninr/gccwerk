@@ -42,6 +42,7 @@ name=$cpu-linux$musl
 mold_sum=$(echo "$mold_sums" | awk -v n="$name" '$1 == n {print $2}')
 [ -n "$mold_sum" ] || { echo "gccplus does not support $name"; exit 1; }
 mkdir -p "$work" "$prefix"; work=$(cd "$work" && pwd) prefix=$(cd "$prefix" && pwd); own=$prefix/lib/gccwerk
+[ -z "$package" ] || { mkdir -p "$package"; package=$(cd "$package" && pwd); }
 cache=; ! command -v ccache > /dev/null || cache="ccache "
 
 say "Sources"
@@ -112,7 +113,7 @@ echo "$mold_sum  $archive" | sha256sum -c - > /dev/null
 tar xzf "$archive"; install -m 755 "mold-$mold-$name/bin/mold" "$own/bin/mold"
 
 say "gccplus"
-$CXX -std=c++20 -O2 -static-libstdc++ -static-libgcc -DGCCPLUS_VERSION="\"$version\"" -o "$prefix/bin/gccplus.new" "$here/src/gccplus.cc"
+$CXX -std=c++20 -O2 -pthread -static-libstdc++ -static-libgcc -DGCCPLUS_VERSION="\"$version\"" -o "$prefix/bin/gccplus.new" "$here/src/gccplus.cc"
 mv "$prefix/bin/gccplus.new" "$prefix/bin/gccplus"
 if [ -z "$host" ]; then
   say "Test"
@@ -121,7 +122,7 @@ if [ -z "$host" ]; then
 fi
 if [ -n "$package" ]; then
   say "Package"
-  mkdir -p "$package"; package=$(cd "$package" && pwd); folder=gccwerk-$version-$name; stage=$(mktemp -d)
+  folder=gccwerk-$version-$name; stage=$(mktemp -d)
   mkdir -p "$stage/$folder/bin" "$stage/$folder/lib"
   cp -a "$prefix/bin/gccplus" "$stage/$folder/bin/"; cp -a "$own" "$stage/$folder/lib/"; cp "$here/LICENSE" "$here/README.md" "$stage/$folder/"
   tar -C "$stage" -c "$folder" | xz -T0 -6 > "$package/$folder.tar.xz"; rm -rf "$stage"

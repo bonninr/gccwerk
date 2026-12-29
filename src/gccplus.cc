@@ -17,10 +17,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <elf.h>
 #include <fcntl.h>
 #include <filesystem>
 #include <map>
+#include <numeric>
 #include <poll.h>
 #include <set>
 #include <sstream>
@@ -160,6 +162,7 @@ struct File {
   vector<Text *> needs;        // all headers, also indirect ones
   unsigned needs_of = 0;       // the state of the include graph that they are from, 0 if not known
   vector<string> notes;        // headers that it includes itself
+  vector<string> shared;       // those of the layers, as the layers spell them
   bool plain = false;          // compiles without the shared headers
   bool built = false;
   uint64_t headers = 0;        // the part of the key for what it includes
@@ -215,7 +218,10 @@ static struct {
   uint64_t *claims = nullptr;
   size_t slots = 0;
   string say; // for the client
+  std::unordered_set<string> pending; // headers that no layer has yet, while the layers load for the first time
+  std::deque<string> finished;        // answers of compilers that came meanwhile
 } g;
+static void start_early(int layer);
 
 static void stamp(const char *what) {
   static const bool on = getenv("GCCPLUS_TIMES");
@@ -336,6 +342,7 @@ static void choose_headers() {
   size_t order = 0;
   std::unordered_map<string, string> resolved;
   for (auto &f : g.files) {
+    f.shared.clear();
     string text;
     read_file(f.path, text);
     f.size = text.size();
@@ -360,6 +367,7 @@ static void choose_headers() {
         spelled = it->second;
       }
       if (!seen.insert(spelled).second) continue;
+      f.shared.push_back(spelled);
       Use &u = uses[spelled];
       if (!u.count++) u.order = order++;
       u.system = found.empty();
@@ -419,7 +427,7 @@ static void drop_layers(size_t from) {
     const pid_t p = k ? g.layers[k].pid : g.root;
     if (p && !kill(p, SIGKILL)) {
       if (k == 0) waitpid(p, nullptr, 0);
-      else for (string m; hear(k - 1, m, 5000) && m != "X " + std::to_string(p);) {}
+      else for (string m; hear(k - 1, m, 5000) && m != "X " + std::to_string(p);) if (m[0] == 'D') g.finished.push_back(m);
     }
     if (k == 0) g.root = 0;
     for (string m; hear(k, m, 0);) {}
@@ -443,14 +451,19 @@ static int layer_ready(int k, vector<size_t> *without = nullptr) {
     return true;
   };
   for (string m;;) {
-    pollfd both[2] = {{g.fds[k][0], POLLIN, 0}, {g.fds[k ? k - 1 : 0][0], POLLIN, 0}};
-    poll(both, k ? 2 : 1, 200);
-    if (both[0].revents) {
+    if (k) start_early(k - 1);
+    pollfd all[max_layers];
+    for (int j = 0; j <= k; ++j) all[j] = {g.fds[j][0], POLLIN, 0};
+    poll(all, k + 1, 200);
+    if (all[k].revents) {
       if (next(0)) return errors;
       continue;
     }
     if (waitpid(g.root, nullptr, WNOHANG) == g.root) { g.root = 0; return -1; }
-    if (k && both[1].revents && hear(k - 1, m, 0) && m[0] == 'X') {
+    for (int j = 0; j < k; ++j) {
+      if (!all[j].revents || !hear(j, m, 0)) continue;
+      if (m[0] == 'D') { g.finished.push_back(m); continue; }
+      if (j != k - 1 || m[0] != 'X') continue;
       // It can also be an assembler whose compiler was stopped. What the layer said before counts first.
       for (pollfd p{g.fds[k][0], POLLIN, 0}; poll(&p, 1, 0) > 0;)
         if (next(0)) return errors;
@@ -549,11 +562,17 @@ static void load_layers() {
   g.words.clear(), g.lacking = 0;
   static bool first = true; // later, a header with an error stays in its group for when that is fixed
   vector<string> late; // may need headers of a later group
+  g.pending.clear();
+  if (first) for (auto &group : g.groups) g.pending.insert(group.begin(), group.end());
   for (size_t n = g.layers.size() - 1; n < g.groups.size() && g.layers.size() < max_layers;) {
     const size_t k = g.layers.size();
     const double t = now();
     const bool last = n + 1 == g.groups.size();
     vector<string> failed = load_some(g.groups[n]);
+    if (first) {
+      if (g.layers.size() > k) for (auto &h : g.layers[k].headers) g.pending.erase(h);
+      if (g.late) for (auto &h : failed) g.pending.erase(h); // no layer will have these
+    }
     if (g.verbose) g.say += format("layer %zu: %zu headers, %.2f s, %zu not usable\n", k, g.groups[n].size(), now() - t, failed.size());
     if (!first && !failed.empty() && !g.lacking) g.lacking = k;
     if (g.layers.size() == k && !first) break; // the groups after it wait
@@ -565,6 +584,7 @@ static void load_layers() {
     } else ++n;
   }
   first = false;
+  g.pending.clear(), g.words.clear();
 }
 
 // The macro changes and includes of a file, in order, also those inside of #if. By text, as the file may never have compiled.
@@ -907,7 +927,15 @@ static bool finish_part(size_t i, string &log) {
   return !changed.empty() && make_old(i, changed);
 }
 
-static bool compile(vector<size_t> todo, bool whole = false, bool background = false) {
+// Files that compile. The first build starts with them while the layers still load.
+struct Jobs {
+  vector<size_t> todo;   // the largest first
+  vector<char> begun;    // by place in todo
+  std::set<size_t> running;
+  vector<size_t> plain;  // for later, without shared headers
+  bool background = false, stopped = false;
+};
+static Jobs prepare_jobs(vector<size_t> todo, bool whole, bool background) {
   std::sort(todo.begin(), todo.end(), [](size_t a, size_t b) { return g.files[a].size > g.files[b].size; });
   for (size_t i : todo) {
     File &f = g.files[i];
@@ -928,72 +956,102 @@ static bool compile(vector<size_t> todo, bool whole = false, bool background = f
     } else if (f.keep) f.keep = f.base || (f.base = make_base(i));
   }
   leave_claims(todo);
-  if (todo.size() == 1) stamp("asks");
-  const int k = int(g.layers.size()) - 1;
-  vector<size_t> plain;
-  size_t next = 0, running = 0;
-  bool ok = true;
-  bool stopped = false;
-  auto done = [&](size_t i) {
-    File &f = g.files[i];
-    f.key = key_with_headers(f), f.headers = key_of_headers(f), f.built = true, f.again = false;
-    // Saved while it compiled: nobody knows which text the compiler read, so the next build makes all of it again.
-    if (string text; !read_file(f.path, text) || text != f.reads) f.built = f.base = f.part = false, f.key = 0, f.keep = f.try_part = false;
-    if (f.try_part) {
-      if (g.verbose) g.say += "only functions of " + f.path + "\n";
-      f.part = true;
-      return;
-    }
-    if (!f.keep) f.base = false;
-    f.part = false, f.text = std::move(f.reads), f.reads.clear();
-    unlink(object(i, ".names").c_str());
-  };
-  while (next < todo.size() || running) {
-    while (next < todo.size() && running < g.jobs) {
-      size_t i = todo[next++];
-      File &f = g.files[i];
-      f.built = false, f.start = now();
-      static unsigned number = 0;
-      f.made = object(i, format(".new%u.o", ++number).c_str()); // a compiler that was stopped can still write to its own
-      if (!f.try_part) read_file(f.path, f.reads);
-      if (k < 0 || f.plain || (f.plain = misfit(f))) { plain.push_back(i); continue; }
-      if (!ask(k, {f.try_part ? "F" : f.keep ? "K" : "C", std::to_string(i), f.path, f.made, object(i, ".log"), object(i, ".notes"), f.try_part ? f.edits : "", object(i, ".names"), g.bodies ? g.objdir + "/bodies.txt" : ""})) { plain.push_back(i); continue; }
-      ++running;
-    }
-    if (!running) break;
-    string m;
-    if (background) {
-      pollfd both[2] = {{g.fds[k][0], POLLIN, 0}, {g.listener, POLLIN, 0}};
-      poll(both, 2, -1);
-      if (both[1].revents && !stopped) stopped = true, ask(k, {"Z"});
-      if (!both[0].revents) continue;
-    }
-    if (!hear(k, m, 60000)) { g.say += "gccplus: the compiler process does not answer\n"; drop_layers(0); return false; }
-    size_t i;
-    int status;
-    long user, kernel, faults;
-    if (sscanf(m.c_str(), "D %zu %d %ld %ld %ld", &i, &status, &user, &kernel, &faults) != 5) continue;
-    --running;
-    if (todo.size() == 1) stamp("compiler ended");
-    File &f = g.files[i];
-    f.time = now() - f.start, f.user = user * 1e-6, f.kernel = kernel * 1e-6;
-    string log;
-    read_file(object(i, ".log"), log);
-    if (f.try_part && (status || !finish_part(i, log))) { // the next larger way
-      unlink(f.made.c_str());
-      if (g.verbose) g.say += log;
-      f.try_part = false, f.keep = f.base || (f.base = make_base(i));
-      if (!f.keep) leave_claims({i});
-      todo.push_back(i);
-      continue;
-    }
-    if (status) { unlink(f.made.c_str()), plain.push_back(i); continue; }
-    f.notes.clear(), f.needs_of = 0;
-    read_notes(object(i, ".notes"), &f.notes, whole_path(f.path));
-    rename(f.made.c_str(), object(i, f.try_part ? ".part.o" : ".o").c_str());
-    g.say += log;
-    done(i);
+  Jobs r;
+  r.todo = std::move(todo), r.begun.resize(r.todo.size()), r.background = background;
+  return r;
+}
+static void start_job(Jobs &jobs, size_t place, int layer) {
+  const size_t i = jobs.todo[place];
+  File &f = g.files[i];
+  jobs.begun[place] = true;
+  f.built = false, f.start = now();
+  static unsigned number = 0;
+  f.made = object(i, format(".new%u.o", ++number).c_str()); // a compiler that was stopped can still write to its own
+  if (!f.try_part) read_file(f.path, f.reads);
+  if (layer < 0 || f.plain || (f.plain = misfit(f)) ||
+      !ask(layer, {f.try_part ? "F" : f.keep ? "K" : "C", std::to_string(i), f.path, f.made, object(i, ".log"), object(i, ".notes"), f.try_part ? f.edits : "", object(i, ".names"), g.bodies ? g.objdir + "/bodies.txt" : ""}))
+    jobs.plain.push_back(i);
+  else jobs.running.insert(i);
+}
+static void job_done(size_t i) {
+  File &f = g.files[i];
+  f.key = key_with_headers(f), f.headers = key_of_headers(f), f.built = true, f.again = false;
+  // Saved while it compiled: nobody knows which text the compiler read, so the next build makes all of it again.
+  if (string text; !read_file(f.path, text) || text != f.reads) f.built = f.base = f.part = false, f.key = 0, f.keep = f.try_part = false;
+  if (f.try_part) {
+    if (g.verbose) g.say += "only functions of " + f.path + "\n";
+    f.part = true;
+    return;
   }
+  if (!f.keep) f.base = false;
+  f.part = false, f.text = std::move(f.reads), f.reads.clear();
+  unlink(object(i, ".names").c_str());
+}
+static void finish_job(Jobs &jobs, const string &m) {
+  size_t i;
+  int status;
+  long user, kernel, faults;
+  if (sscanf(m.c_str(), "D %zu %d %ld %ld %ld", &i, &status, &user, &kernel, &faults) != 5 || !jobs.running.erase(i)) return;
+  if (jobs.todo.size() == 1) stamp("compiler ended");
+  File &f = g.files[i];
+  f.time = now() - f.start, f.user = user * 1e-6, f.kernel = kernel * 1e-6;
+  string log;
+  read_file(object(i, ".log"), log);
+  if (f.try_part && (status || !finish_part(i, log))) { // the next larger way
+    unlink(f.made.c_str());
+    if (g.verbose) g.say += log;
+    f.try_part = false, f.keep = f.base || (f.base = make_base(i));
+    if (!f.keep) leave_claims({i});
+    jobs.todo.push_back(i), jobs.begun.push_back(false);
+    return;
+  }
+  if (status) { unlink(f.made.c_str()), jobs.plain.push_back(i); return; }
+  f.notes.clear(), f.needs_of = 0;
+  read_notes(object(i, ".notes"), &f.notes, whole_path(f.path));
+  rename(f.made.c_str(), object(i, f.try_part ? ".part.o" : ".o").c_str());
+  g.say += log;
+  job_done(i);
+}
+static Jobs *early = nullptr;
+// While the layers after this one load: files that need none of their headers. Before the first own headers are there, the
+// largest files start as well, as nothing else can use the processor. They read their headers themselves.
+static void start_early(int layer) {
+  if (!early || g.pending.empty()) return;
+  for (; !g.finished.empty(); g.finished.pop_front()) finish_job(*early, g.finished.front());
+  if (layer < 1) return;
+  for (int all = 0; all <= (layer == 1); ++all)
+    for (size_t p = 0; p < early->todo.size() && early->running.size() + 1 < g.jobs; ++p) {
+      if (early->begun[p]) continue;
+      auto &own = g.files[early->todo[p]].shared;
+      if (all || std::none_of(own.begin(), own.end(), [](auto &h) { return g.pending.count(h); })) start_job(*early, p, layer), g.words.clear();
+    }
+}
+
+static bool compile(vector<size_t> todo, bool whole = false, bool background = false, Jobs *begun = nullptr) {
+  Jobs own;
+  if (!begun) own = prepare_jobs(std::move(todo), whole, background), begun = &own;
+  Jobs &jobs = *begun;
+  vector<size_t> &plain = jobs.plain;
+  bool ok = true;
+  if (jobs.todo.size() == 1) stamp("asks");
+  const int k = int(g.layers.size()) - 1;
+  if (k < 0) plain.insert(plain.end(), jobs.running.begin(), jobs.running.end()), jobs.running.clear(); // they ended with it
+  for (size_t next = 0;;) {
+    for (; !g.finished.empty(); g.finished.pop_front()) finish_job(jobs, g.finished.front());
+    for (; next < jobs.todo.size() && jobs.running.size() < g.jobs; ++next)
+      if (!jobs.begun[next]) start_job(jobs, next, k);
+    if (jobs.running.empty() && next == jobs.todo.size()) break;
+    if (jobs.running.empty()) continue;
+    pollfd all[max_layers + 1];
+    for (int j = 0; j <= k; ++j) all[j] = {g.fds[j][0], POLLIN, 0};
+    all[k + 1] = {g.listener, POLLIN, 0};
+    const int n = poll(all, k + 1 + background, background ? -1 : 60000);
+    if (background && all[k + 1].revents && !jobs.stopped) jobs.stopped = true, ask(k, {"Z"});
+    if (!n) { g.say += "gccplus: the compiler process does not answer\n"; drop_layers(0); return false; }
+    for (int j = 0; j <= k; ++j)
+      if (string m; all[j].revents && hear(j, m, 0)) finish_job(jobs, m);
+  }
+  const bool stopped = jobs.stopped;
   if (background && (stopped || !plain.empty())) return false;
   // Without shared headers: to be sure of an error, and for files that do not fit them. What the first try claimed is free.
   for (size_t i : plain) g.files[i].keep = g.files[i].try_part = false;
@@ -1016,7 +1074,7 @@ static bool compile(vector<size_t> todo, bool whole = false, bool background = f
       g.say += "without shared headers: " + f.path + "\n" + log.substr(0, 600) + "\n";
     }
     f.plain = true, f.keep = false;
-    done(plain[n]);
+    job_done(plain[n]);
   }
   return ok;
 }
@@ -1172,10 +1230,15 @@ static bool build() {
   for (auto &[p, t] : g.texts) key_of(p, t);
   const bool changed = std::exchange(g.changed, false); // also since the last build
   stamp("build");
+  Jobs first;
   if (g.files.empty()) {
     for (auto &s : g.sources) g.files.push_back({}), g.files.back().path = s;
     choose_headers();
+    vector<size_t> all(g.files.size());
+    std::iota(all.begin(), all.end(), size_t(0));
+    first = prepare_jobs(std::move(all), false, false), early = &first;
     load_layers();
+    early = nullptr;
   }
   static std::unordered_map<string, uint64_t> loaded; // the headers in memory
   new_bodies(loaded);
@@ -1195,10 +1258,10 @@ static bool build() {
   const double layers = now();
   vector<size_t> todo;
   for (size_t i = 0; i < g.files.size(); ++i)
-    if (!g.files[i].built || g.files[i].again || g.files[i].key != key_with_headers(g.files[i])) todo.push_back(i);
+    if (!first.todo.empty() || !g.files[i].built || g.files[i].again || g.files[i].key != key_with_headers(g.files[i])) todo.push_back(i);
   const bool linked = !access(g.out.c_str(), X_OK);
   if (todo.empty() && linked && !g.relink) return true;
-  if (!todo.empty() && !compile(todo)) return false;
+  if (!todo.empty() && !compile(todo, false, false, first.todo.empty() ? nullptr : &first)) return false;
   // The files together found all includes. The keys from before that would not match in the next build.
   for (auto &f : g.files)
     if (f.built && f.key && f.needs_of != g.graph_state) f.key = key_with_headers(f), f.headers = key_of_headers(f);

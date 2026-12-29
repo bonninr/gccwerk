@@ -29,9 +29,9 @@
 #include "attribs.h"
 #include "cpplib.h"
 #include "resident.h"
+#include <sys/mman.h>
 #include <poll.h>
 #include <spawn.h>
-#include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/signalfd.h>
@@ -46,6 +46,7 @@ extern bool (*symtab_elsewhere_hook) (symtab_node *);
 extern void (*symtab_prepare_hook) (void);
 extern void (*compiled_hook) (void);
 extern tree cdtor_comdat_group (tree, tree);
+static void start_process (void);
 extern void resident_prepare_functions (void);
 
 bool resident_at_step = false;
@@ -558,6 +559,7 @@ try_header (void)
 	{
 	  if (p == 0)
 	    {
+	      start_process ();
 	      prctl (PR_SET_PDEATHSIG, SIGKILL);
 	      on_trial = true;
 	      trial_start = header_number;
@@ -588,6 +590,55 @@ try_header (void)
     }
 }
 
+extern void ggc_start_process (void);
+extern void resident_start_memory (void);
+
+/* After a fork: memory of this process alone.  */
+static void
+start_process (void)
+{
+  resident_start_memory ();
+  ggc_start_process ();
+}
+
+/* Puts the code of the compiler on large pages, which all forks share.  The processor then finds its addresses faster.  */
+extern "C" char __executable_start[] __attribute__ ((weak)), etext[] __attribute__ ((weak));
+
+static void
+move_code (void)
+{
+#if defined (__x86_64__) || defined (__aarch64__)
+  const uintptr_t large = 2 << 20;
+  if (!__executable_start || !etext || getenv ("GCCPLUS_SMALL_PAGES"))
+    return;
+  uintptr_t from = 0, to = 0;
+  /* The part of the file that is code.  */
+  if (FILE *f = fopen ("/proc/self/maps", "r"))
+    {
+      char line[4400], rights[8];
+      unsigned long a, b;
+      while (fgets (line, sizeof line, f))
+	if (sscanf (line, "%lx-%lx %7s", &a, &b, rights) == 3 && rights[2] == 'x' && a <= (uintptr_t) etext - 1
+	    && b >= (uintptr_t) etext)
+	  from = a, to = b;
+      fclose (f);
+    }
+  from = (from + large - 1) & -large, to &= -large;
+  if (from >= to)
+    return;
+  const size_t size = to - from;
+  char *room = (char *) mmap (NULL, size + large, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (room == (char *) MAP_FAILED)
+    return;
+  char *copy = (char *) (((uintptr_t) room + large - 1) & -large);
+  madvise (copy, size, MADV_HUGEPAGE);
+  memcpy (copy, (char *) from, size);
+  __builtin___clear_cache (copy, copy + size);
+  if (!mprotect (copy, size, PROT_READ | PROT_EXEC))
+    mremap (copy, size, size, MREMAP_MAYMOVE | MREMAP_FIXED, (void *) from);
+#endif
+}
+
 static void
 ignore (cpp_reader *)
 {
@@ -603,6 +654,8 @@ resident_init (void)
   waiting = true;
   unsetenv ("GCCPLUS_FD");
   prctl (PR_SET_PDEATHSIG, SIGKILL);
+  move_code ();
+  start_process ();
   c_register_pragma_with_early_handler ("GCC", "gccplus_step", ignore, at_step);
   c_register_pragma_with_early_handler ("GCC", "gccplus_header", ignore, before_header);
   cpp_included_hook = note_include;
@@ -1111,6 +1164,7 @@ resident_step (void)
       if (p == 0)
 	{
 	  close (ended);
+	  start_process ();
 	  sigprocmask (SIG_SETMASK, &before, NULL);
 	  prctl (PR_SET_PDEATHSIG, SIGKILL);
 	  if (!next)

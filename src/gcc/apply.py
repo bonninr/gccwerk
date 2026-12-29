@@ -14,9 +14,9 @@ def edit(name, *pairs):
         f.write(text)
 
 
-for f in ('resident.cc', 'resident.h'):
+for f in ('resident.cc', 'resident.h', 'resident-memory.cc'):
     shutil.copy(here / f, tree / 'gcc/cp' / f)
-edit('gcc/cp/Make-lang.in', ('\tcp/reflect.o cp/rtti.o \\\n', '\tcp/reflect.o cp/resident.o cp/rtti.o \\\n'))
+edit('gcc/cp/Make-lang.in', ('\tcp/reflect.o cp/rtti.o \\\n', '\tcp/reflect.o cp/resident.o cp/resident-memory.o cp/rtti.o \\\n'))
 edit('gcc/cp/parser.cc',
      ('/* The parser.  */\nstatic cp_parser *cp_parser_new (cp_lexer *);\n',
       '#include "resident.h"\n\n/* The parser.  */\nstatic cp_parser *cp_parser_new (cp_lexer *);\nstatic cp_lexer *cp_lexer_fill (cp_lexer *);\nstatic void cp_parser_new_bodies (cp_parser *);\n'),
@@ -92,6 +92,66 @@ edit('gcc/cgraphunit.cc',
       '		if (!(symtab_elsewhere_hook && symtab_elsewhere_hook (edge->callee))\n		    && edge->callee->definition\n		    && (!DECL_EXTERNAL (edge->callee->decl)\n'),
      ('	    if (ref->referred->definition\n		&& (!DECL_EXTERNAL (ref->referred->decl)\n',
       '	    if (!(symtab_elsewhere_hook && symtab_elsewhere_hook (ref->referred))\n		&& ref->referred->definition\n		&& (!DECL_EXTERNAL (ref->referred->decl)\n'))
+edit('gcc/ggc-page.cc',
+     ('/* Allocate SIZE bytes of anonymous memory, preferably near PREF,\n', '''/* In a process that forks, memory comes from large pages.  A new process leaves the rest of its parent's pages alone, as
+   each page that it writes to would be a copy.  */
+static char *large_next, *large_end;
+static bool use_large;
+static const size_t large_page = 2 << 20;
+static unsigned long started_orders[2];	/* that have a page of this process, by bit */
+
+void
+ggc_start_process (void)
+{
+  use_large = true;
+  large_next = (char *) (((uintptr_t) large_next + large_page - 1) & -large_page);
+  if (large_next > large_end)
+    large_next = large_end;
+#ifdef USING_MALLOC_PAGE_GROUPS
+#error "needs mmap"
+#endif
+  for (int i = 0; i < num_free_list; i++)
+    G.free_lists[i].free_pages = NULL;
+  started_orders[0] = started_orders[1] = 0;
+}
+
+static char *
+alloc_large (size_t size)
+{
+  if (!use_large || size > 8 * large_page)
+    return NULL;
+  if ((size_t) (large_end - large_next) < size)
+    {
+      const size_t room = 16 * large_page;
+      char *p = (char *) mmap (NULL, room + large_page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+      if (p == (char *) MAP_FAILED)
+	return NULL;
+      large_next = (char *) (((uintptr_t) p + large_page - 1) & -large_page);
+      large_end = large_next + room;
+      madvise (large_next, room, MADV_HUGEPAGE);
+    }
+  char *p = large_next;
+  large_next += size;
+  return p;
+}
+
+/* Allocate SIZE bytes of anonymous memory, preferably near PREF,
+'''),
+     ('alloc_anon (char *pref ATTRIBUTE_UNUSED, size_t size, bool check)\n{\n', '''alloc_anon (char *pref ATTRIBUTE_UNUSED, size_t size, bool check)
+{
+  if (char *p = alloc_large (size))
+    {
+      G.bytes_mapped += size;
+      return p;
+    }
+'''),
+     ('  if (entry == NULL || entry->num_free_objects == 0)\n    {\n      struct page_entry *new_entry;\n', '''  if (entry == NULL || entry->num_free_objects == 0
+      || (use_large && !(started_orders[order / 64] >> (order % 64) & 1)))
+    {
+      struct page_entry *new_entry;
+      if (use_large)
+	started_orders[order / 64] |= 1ul << (order % 64);
+'''))
 edit('gcc/except.cc', ('  if (crtl->nothrow\n      && (cgraph_node::get', '  /* The server replaces functions one by one, so that callers must not rely on this.  */\n  extern void (*compiled_hook) (void);\n  if (crtl->nothrow && !(compiled_hook && !optimize)\n      && (cgraph_node::get'))
 edit('libcpp/files.cc',
      ('search_path_head (cpp_reader *pfile, const char *fname, int angle_brackets,\n\t\t  enum include_type type, bool suppress_diagnostic)\n{\n',
@@ -99,17 +159,35 @@ edit('libcpp/files.cc',
      ('bool\n_cpp_stack_include (cpp_reader *pfile,', '''/* Called for each #include, also if the file is not read again.  */
 void (*cpp_included_hook) (const char *from, const char *to);
 
-/* Whether FILE was read before under another path and has nothing new.  */
+/* Whether FILE was read before under another path and has nothing new.  An
+   editor can have replaced it since: it is another inode then, with other text,
+   but the server decides when a layer reads it again.  */
 static bool
 known_by_other_path (cpp_reader *pfile, _cpp_file *file, bool import)
 {
   if (file->stack_count || file->err_no || !file->st.st_ino)
     return false;
-  for (_cpp_file *f = pfile->all_files; f; f = f->next_file)
-    if (f != file && f->stack_count && f->st.st_ino == file->st.st_ino
-	&& f->st.st_dev == file->st.st_dev)
-      return is_known_idempotent_file (pfile, f, import);
-  return false;
+  _cpp_file *found = NULL;
+  char *real = NULL;
+  for (_cpp_file *f = pfile->all_files; f && !found; f = f->next_file)
+    {
+      if (f == file || !f->stack_count)
+	continue;
+      if (f->st.st_ino == file->st.st_ino && f->st.st_dev == file->st.st_dev)
+	found = f;
+      else if (f->path && !filename_cmp (lbasename (f->path),
+					 lbasename (file->path)))
+	{
+	  if (!real)
+	    real = lrealpath (file->path);
+	  char *other = lrealpath (f->path);
+	  if (!filename_cmp (real, other))
+	    found = f;
+	  free (other);
+	}
+    }
+  free (real);
+  return found && is_known_idempotent_file (pfile, found, import);
 }
 
 bool\n_cpp_stack_include (cpp_reader *pfile,'''),
