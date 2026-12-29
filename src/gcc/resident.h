@@ -6,6 +6,8 @@
 extern bool resident_at_step;
 /* In a process of a server.  A file with an error compiles again without it, and that one writes the messages.  */
 extern bool resident_active;
+extern bool resident_split_token (void);
+extern void resident_split_later (void);
 /* Registers the pragma if a server started this process.  */
 extern void resident_init (void);
 /* Reports the layer and waits.  Returns true in a process with more to parse.  */

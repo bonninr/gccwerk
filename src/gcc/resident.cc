@@ -24,6 +24,7 @@
 #include "output.h"
 #include "target.h"
 #include "diagnostic.h"
+#include "diagnostics/file-cache.h"
 #include "stringpool.h"
 #include "stor-layout.h"
 #include "attribs.h"
@@ -646,9 +647,141 @@ ignore (cpp_reader *)
 {
 }
 
+/* A compiler that waits for new text.  It compiles one file with the output of plain GCC: nothing here is shared with other
+   files, and none of the changes for layers is on.  It reads the file up to a line below the last #include, handles all
+   of that, and waits.  For each request a fork of it reads the rest of the file as it is then.
+
+   GCCPLUS_SPLIT has the number of a socket and the place where to split at the earliest.  The compiler says "W PLACE" when
+   it waits, or "N" if it cannot.  A request is the path of the object, and the answer "D STATUS": 0 for good, 77 if the
+   text above the split changed.  */
+
+extern size_t cpp_split_at;
+extern bool cpp_split_now;
+extern size_t cpp_split_place (cpp_reader *);
+extern bool cpp_split_continue (cpp_reader *, const char *);
+extern void (*written_hook) (void);
+static int split_fd = -1;
+
+static void
+split_say (const char *text)
+{
+  if (send (split_fd, text, strlen (text) + 1, MSG_NOSIGNAL) < 0)
+    _exit (1);
+}
+
+static void
+split_init (const char *how)
+{
+  if (sscanf (how, "%d %zu", &split_fd, &cpp_split_at) != 2)
+    fatal_error (UNKNOWN_LOCATION, "bad %<GCCPLUS_SPLIT%>");
+  unsetenv ("GCCPLUS_SPLIT");
+  prctl (PR_SET_PDEATHSIG, SIGKILL);
+  start_process ();
+}
+
+/* Whether the end of the tokens is that of the split.  */
+bool
+resident_split_token (void)
+{
+  return cpp_split_now;
+}
+
+/* Not here: try the next line.  */
+void
+resident_split_later (void)
+{
+  cpp_split_now = false;
+  cpp_split_at = cpp_split_place (parse_in) + 1;
+}
+
+static void
+split_written (void)
+{
+  int status = 0;
+  if ((waitpid (assembler, &status, 0) < 0 || status) && !seen_error ())
+    error ("the assembler failed");
+}
+
+/* The assembly of a request goes to an assembler, first what the file has already.  */
+static void
+split_assembler (char *object)
+{
+  int ends[2];
+  if (pipe2 (ends, O_CLOEXEC))
+    fatal_error (UNKNOWN_LOCATION, "cannot create a pipe: %m");
+  fcntl (ends[1], F_SETPIPE_SZ, 1 << 20);
+  posix_spawn_file_actions_t actions;
+  posix_spawn_file_actions_init (&actions);
+  posix_spawn_file_actions_adddup2 (&actions, ends[0], 0);
+  const char *as = getenv ("GCCPLUS_AS");
+  char *words = xstrdup (as ? as : "as\n");
+  auto_vec<char *> args;
+  for (char *w = strtok (words, "\n"); w; w = strtok (NULL, "\n"))
+    args.safe_push (w);
+  args.safe_push (xstrdup ("-o"));
+  args.safe_push (object);
+  args.safe_push (NULL);
+  if (int e = posix_spawnp (&assembler, args[0], &actions, NULL, args.address (), environ))
+    fatal_error (UNKNOWN_LOCATION, "cannot start %qs: %s", args[0], xstrerror (e));
+  close (ends[0]);
+  FILE *f = fopen (asm_file_name, "r");
+  char text[4096];
+  for (size_t n; f && (n = fread (text, 1, sizeof text, f)) > 0;)
+    if (write (ends[1], text, n) != (ssize_t) n)
+      fatal_error (UNKNOWN_LOCATION, "cannot write to the assembler: %m");
+  if (f)
+    fclose (f);
+  dup2 (ends[1], fileno (asm_out_file));
+  close (ends[1]);
+  written_hook = split_written;
+}
+
+/* Waits at the split, and returns in a process that compiles the rest.  */
+static void
+resident_wait (void)
+{
+  cpp_split_now = false;
+  if (seen_error () || !asm_out_file || !asm_file_name)
+    {
+      split_say ("N");
+      _exit (0);
+    }
+  fflush (NULL);
+  char text[4200];
+  snprintf (text, sizeof text, "W %zu", cpp_split_place (parse_in));
+  split_say (text);
+  for (;;)
+    {
+      ssize_t n = recv (split_fd, text, sizeof text - 1, 0);
+      if (n <= 0)
+	_exit (0);
+      text[n] = 0;
+      pid_t p = fork ();
+      if (p == 0)
+	{
+	  prctl (PR_SET_PDEATHSIG, SIGKILL);
+	  close (split_fd);
+	  split_fd = -1;
+	  start_process ();
+	  if (!cpp_split_continue (parse_in, main_input_filename))
+	    _exit (77);
+	  global_dc->get_file_cache ().forcibly_evict_file (main_input_filename);
+	  split_assembler (xstrdup (text));
+	  return;
+	}
+      int status = -1;
+      while (p > 0 && waitpid (p, &status, 0) < 0 && errno == EINTR)
+	;
+      snprintf (text, sizeof text, "D %d", WIFEXITED (status) ? WEXITSTATUS (status) : 1);
+      split_say (text);
+    }
+}
+
 void
 resident_init (void)
 {
+  if (const char *how = getenv ("GCCPLUS_SPLIT"))
+    split_init (how);
   const char *fd = getenv ("GCCPLUS_FD");
   if (!fd)
     return;
@@ -1061,6 +1194,16 @@ start_compiler (char **field)
 bool
 resident_step (void)
 {
+  if (cpp_split_now)
+    {
+      resident_wait ();
+      return true;
+    }
+  if (split_fd >= 0)
+    {
+      split_say ("N"); /* there was no place to split */
+      _exit (0);
+    }
   if (resident_at_step && source_after_bodies)
     {
       resident_at_step = false;

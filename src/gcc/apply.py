@@ -795,3 +795,104 @@ edit('gcc/ggc-page.cc',
       "  page_entry *pe = lookup_page_table_entry (p);\n  if (pe->process != this_process)\n    return;\n  size_t order = pe->order;\n  size_t size = OBJECT_SIZE (order);\n\n  if (GATHER_STATISTICS)\n    ggc_free_overhead (p);\n"),
      ("static unsigned long started_orders[2];", "static unsigned this_process;\nstatic unsigned long started_orders[2];"),
      ("  use_large = true;\n", "  use_large = true;\n  this_process++;\n"))
+
+# A compiler that waits below the last #include of its file, see resident_wait in resident.cc
+edit('libcpp/lex.cc',
+     ('      if (buffer->next_line < buffer->rlimit)\n	{\n	  _cpp_clean_line (pfile);\n	  return true;\n	}\n',
+      '''      if (cpp_split_at && !buffer->prev && !lexing_raw_string
+	  && !pfile->state.skipping && !pfile->state.parsing_args
+	  && !pfile->state.in_directive && !pfile->state.in_deferred_pragma
+	  && !pfile->context->prev
+	  && buffer->next_line < buffer->rlimit /* the end counts lines in its own way */
+	  && (size_t) (buffer->next_line - buffer->buf) >= cpp_split_at)
+	{
+	  cpp_split_at = 0;
+	  cpp_split_now = true;
+	  return false;
+	}
+
+      if (buffer->next_line < buffer->rlimit)
+	{
+	  _cpp_clean_line (pfile);
+	  return true;
+	}
+'''),
+     ('	      /* Now pop the buffer that _cpp_get_fresh_line did not.  */\n	      _cpp_pop_buffer (pfile);\n',
+      '	      /* Now pop the buffer that _cpp_get_fresh_line did not.  */\n	      if (!cpp_split_now)\n		_cpp_pop_buffer (pfile);\n'),
+     ('static bool get_fresh_line_impl (cpp_reader *pfile);\n', '''static bool get_fresh_line_impl (cpp_reader *pfile);
+
+/* Where the main file splits: the first line that starts at this place or later
+   ends the tokens for now.  */
+size_t cpp_split_at;
+bool cpp_split_now;
+
+/* The place of the split.  */
+size_t
+cpp_split_place (cpp_reader *pfile)
+{
+  return pfile->buffer->next_line - pfile->buffer->buf;
+}
+
+/* Continue with what PATH contains now.  False if the text before the split is
+   not the same any more.  */
+bool
+cpp_split_continue (cpp_reader *pfile, const char *path)
+{
+  cpp_buffer *buffer = pfile->buffer;
+  const size_t place = buffer->next_line - buffer->buf;
+  FILE *f = fopen (path, "rb");
+  if (!f)
+    return false;
+  fseek (f, 0, SEEK_END);
+  const long size = ftell (f);
+  rewind (f);
+  if (size < 0 || (size_t) size <= place)
+    {
+      fclose (f);
+      return false;
+    }
+  /* As _cpp_convert_input does it.  */
+  uchar *text = XNEWVEC (uchar, size + 64);
+  const size_t got = fread (text, 1, size, f);
+  fclose (f);
+  if (got != (size_t) size || memcmp (text, buffer->buf, place))
+    return false;
+  memset (text + size, 0, 64);
+  if (size && text[size - 1] == '\\r')
+    text[size] = '\\r';
+  else
+    text[size] = '\\n';
+  buffer->buf = text;
+  buffer->next_line = text + place;
+  buffer->rlimit = text + size;
+  return true;
+}
+'''))
+edit('gcc/cp/parser.cc',
+     ('      cp_lexer_get_preprocessor_token (C_LEX_STRING_NO_JOIN, tok);\n    }\n\n  XDELETEVEC (raw_data_buf);\n',
+      '''      cp_lexer_get_preprocessor_token (C_LEX_STRING_NO_JOIN, tok);
+      /* The file can only split between two declarations.  */
+      while (tok->type == CPP_EOF && resident_split_token ())
+	{
+	  int depth = 0;
+	  for (cp_token *t = lexer->buffer->address (); t < tok; t++)
+	    if (t->type == CPP_OPEN_BRACE || t->type == CPP_OPEN_PAREN)
+	      depth++;
+	    else if (t->type == CPP_CLOSE_BRACE || t->type == CPP_CLOSE_PAREN)
+	      depth--;
+	  if (depth == 0 && tok != lexer->buffer->address ()
+	      && (tok[-1].type == CPP_SEMICOLON || tok[-1].type == CPP_CLOSE_BRACE
+		  || tok[-1].type == CPP_PRAGMA_EOL))
+	    break;
+	  if (getenv ("GCCPLUS_SPLIT_WHY"))
+	    fprintf (stderr, "no split at line %d: depth %d, token %d\\n", LOCATION_LINE (tok->location), depth, tok == lexer->buffer->address () ? -1 : (int) tok[-1].type);
+	  resident_split_later ();
+	  cp_lexer_get_preprocessor_token (C_LEX_STRING_NO_JOIN, tok);
+	}
+    }
+
+  XDELETEVEC (raw_data_buf);
+'''))
+edit('gcc/toplev.cc',
+     ('  if (compiled_hook)\n    compiled_hook ();\n', '  if (compiled_hook)\n    compiled_hook ();\n  if (written_hook)\n    written_hook ();\n'),
+     ('void (*compiled_hook) (void);\n\nstatic void\nfinalize ()', 'void (*compiled_hook) (void);\n/* The same, without any other effect on the code.  */\nvoid (*written_hook) (void);\n\nstatic void\nfinalize ()'))
