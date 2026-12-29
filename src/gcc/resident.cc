@@ -44,12 +44,14 @@ extern "C" void __gcov_reset (void) __attribute__ ((weak));
 extern void (*cpp_included_hook) (const char *from, const char *to);
 extern bool (*symtab_elsewhere_hook) (symtab_node *);
 extern void (*symtab_prepare_hook) (void);
+extern void symtab_wake_all (void);
 extern void (*compiled_hook) (void);
 extern tree cdtor_comdat_group (tree, tree);
 static void start_process (void);
 extern void resident_prepare_functions (void);
 
 bool resident_at_step = false;
+bool resident_active = false;
 static bool waiting = false;	/* steps count, as this is no compiler */
 static int layer = 0;
 static int unit = -1;		/* the file that this compiler has */
@@ -651,7 +653,7 @@ resident_init (void)
   if (!fd)
     return;
   first_fd = atoi (fd);
-  waiting = true;
+  waiting = resident_active = true;
   unsetenv ("GCCPLUS_FD");
   prctl (PR_SET_PDEATHSIG, SIGKILL);
   move_code ();
@@ -754,6 +756,7 @@ check_macros (const char *p, const char *end, tree fn)
 static void
 resident_read_bodies (const char *list, const char *path)
 {
+  symtab_wake_all ();
   size_t size;
   char *lines = read_text (list, &size);
   FILE *out = fopen (path, "w");
@@ -873,7 +876,7 @@ resident_next_body (void)
     return NULL_TREE;
   tree fn = patched[next_body++];
   /* As before its first body.  */
-  cgraph_node *node = cgraph_node::get (fn);
+  cgraph_node *node = cgraph_node::get_create (fn); /* it can sleep */
   node->reset ();
   node->definition = false;
   for (tree p = DECL_ARGUMENTS (fn); p; p = DECL_CHAIN (p))

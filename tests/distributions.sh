@@ -7,7 +7,7 @@ platform= limit=60
 case $(basename "$package") in
   *-linux-musl.*) images="alpine:3.20 alpine:3.22 alpine:edge" ;;
   *-x86_64-linux.*) images="ubuntu:20.04 ubuntu:22.04 ubuntu:24.04 debian:12 debian:13 fedora:latest almalinux:8 almalinux:9 almalinux:10 amazonlinux:2023 opensuse/tumbleweed archlinux:latest" ;;
-  *-aarch64-linux.*) images="ubuntu:20.04 ubuntu:22.04 ubuntu:24.04 debian:12 debian:13 fedora:latest almalinux:8 almalinux:9 almalinux:10 amazonlinux:2023 opensuse/tumbleweed" ;;
+  *-aarch64-linux.*) images="ubuntu:22.04 ubuntu:24.04 debian:12 debian:13 fedora:latest almalinux:9 almalinux:10 amazonlinux:2023 opensuse/tumbleweed" ;;
   *-riscv64-linux.*) platform=linux/riscv64 images="ubuntu:24.04 debian:13" ;;
   *-ppc64le-linux.*) platform=linux/ppc64le images="ubuntu:24.04 debian:13" ;;
   *-s390x-linux.*) platform=linux/s390x images="ubuntu:24.04 debian:13" ;;

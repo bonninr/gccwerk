@@ -92,7 +92,7 @@ gccwerk compiles any C++ version that GCC 16.2 does, because GCC still reads eve
 |---|---|---|
 | x86-64 | glibc 2.28 or newer | Tested |
 | x86-64 | musl (Alpine) | Not tested yet |
-| arm64 | glibc 2.28 or newer | Not tested yet |
+| arm64 | glibc 2.34 or newer | Not tested yet |
 | arm64 | musl (Alpine) | Not tested yet |
 | RISC-V, 64-bit | glibc 2.39 or newer | Not tested yet |
 | POWER8 and newer, little endian | glibc 2.39 or newer | Not tested yet |

@@ -79,4 +79,4 @@ gh workflow run packages.yml -f systems=x86_64-linux,aarch64-linux
 gh run download --name x86_64-linux
 ```
 
-The packages for glibc systems come from AlmaLinux 8, so that they also run on newer systems. Tests for processors without a runner use QEMU.
+The x86-64 package for glibc comes from AlmaLinux 8 and the arm64 one from AlmaLinux 9, so that they also run on newer systems. Tests for processors without a runner use QEMU.

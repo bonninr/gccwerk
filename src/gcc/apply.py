@@ -196,6 +196,17 @@ bool\n_cpp_stack_include (cpp_reader *pfile,'''),
       '  if (cpp_included_hook && file && type != IT_CMDLINE && known_by_other_path (pfile, file, type == IT_IMPORT))\n    return false;\n'),
      ('  if (IS_ABSOLUTE_PATH (fname) || *fname == \'\\0\')\n    return &pfile->no_search_path;\n\n  /* pfile->buffer is NULL when',
       '  if (IS_ABSOLUTE_PATH (fname) || *fname == \'\\0\'\n      || (cpp_included_hook && type == IT_CMDLINE))\n    return &pfile->no_search_path;\n\n  /* pfile->buffer is NULL when'))
+edit('gcc/cp/name-lookup.cc',
+     ('#include "c-family/name-hint.h"\n', '#include "c-family/name-hint.h"\n#include "resident.h"\n'),
+     ('			  bool suggest_misspellings)\n{\n  /* First, search', '			  bool suggest_misspellings)\n{\n  if (resident_active)\n    return name_hint ();\n  /* First, search'),
+     ('  gcc_assert (TREE_CODE (name) == IDENTIFIER_NODE);\n\n  /* Look up function-like macros first;', '  gcc_assert (TREE_CODE (name) == IDENTIFIER_NODE);\n  if (resident_active)\n    return name_hint ();\n\n  /* Look up function-like macros first;'))
+edit('gcc/cgraph.cc',
+     ('  if (first_clone && !first_clone->inlined_to)\n    return first_clone;\n\n  cgraph_node *node = cgraph_node::create (decl);\n', '  if (first_clone && first_clone->previous == first_clone)\n    symtab_wake_1 (first_clone);\n  if (first_clone && !first_clone->inlined_to)\n    return first_clone;\n\n  cgraph_node *node = cgraph_node::create (decl);\n'),
+     ('cgraph_node *\ncgraph_node::get_create (tree decl)\n', 'extern void symtab_wake_1 (symtab_node *);\n\ncgraph_node *\ncgraph_node::get_create (tree decl)\n'),
+     ('			   bool indir_unknown_callee, bool cloning_p)\n{\n', '			   bool indir_unknown_callee, bool cloning_p)\n{\n  extern void symtab_wake_1 (symtab_node *);\n  if (callee && callee->previous == callee)\n    symtab_wake_1 (callee);\n'))
+edit('gcc/symtab.cc',
+     ('  symtab->unregister (this);\n', '  extern void symtab_wake_1 (symtab_node *);\n  if (previous == this)\n    symtab_wake_1 (this);\n  symtab->unregister (this);\n'),
+     ('symtab_node::create_reference (symtab_node *referred_node,\n			       enum ipa_ref_use use_type, gimple *stmt)\n{\n', 'symtab_node::create_reference (symtab_node *referred_node,\n			       enum ipa_ref_use use_type, gimple *stmt)\n{\n  extern void symtab_wake_1 (symtab_node *);\n  if (referred_node->previous == referred_node)\n    symtab_wake_1 (referred_node);\n'))
 edit('gcc/cp/pt.cc',
      ('#include "gcc-rich-location.h"\n', '#include "gcc-rich-location.h"\n#include "resident.h"\n'),
      ('	  bool complete = tinst_complete_p (tinst);\n', '	  bool complete = tinst_complete_p (tinst) || resident_skip (tinst->maybe_get_node ());\n'))
@@ -208,7 +219,8 @@ edit('gcc/cp/decl2.cc',
 
 /* The deferred functions that have nothing left to do for c_parse_final_cleanups, by place.  */
 static auto_vec<bool> settled;
-#define SETTLED(I) ((I) < settled.length () && settled[I])
+extern void symtab_sleep (void);
+#define SETTLED(I) ((I) < settled.length () && settled[I] && !resident_bodies_mode)
 
 void
 resident_prepare_functions (void)
@@ -245,11 +257,12 @@ resident_prepare_functions (void)
       tree decl = (*deferred_fns)[ready];
       if (!DECL_SAVED_TREE (decl) || !DECL_INITIAL (decl))
 	continue;
-      if (!DECL_INTERFACE_KNOWN (decl) && !DECL_TEMPLOID_INSTANTIATION (decl))
+      if (!DECL_INTERFACE_KNOWN (decl) && !DECL_TEMPLOID_INSTANTIATION (decl)
+	  && !(DECL_DECLARED_INLINE_P (decl) && DECL_NONGNU_INLINE_P (decl) && TREE_PUBLIC (decl)))
 	continue;
       import_export_decl (decl);
       cgraph_node *n = cgraph_node::get_create (decl);
-      if (DECL_NOT_REALLY_EXTERN (decl) && DECL_COMDAT (decl) && n->definition && decl_needed_p (decl))
+      if (DECL_NOT_REALLY_EXTERN (decl) && DECL_COMDAT (decl) && n->definition)
 	{
 	  if (n->cpp_implicit_alias)
 	    n = n->get_alias_target ();
@@ -266,9 +279,23 @@ resident_prepare_functions (void)
       cgraph_node *n = cgraph_node::get (decl);
       if (n && n->cpp_implicit_alias)
 	n = n->get_alias_target ();
-      settled.safe_push (n && n->definition && !DECL_EXTERNAL (n->decl) && !DECL_EXTERNAL (decl)
+      settled.safe_push (n && n->definition
+			 && (DECL_REALLY_EXTERN (decl) || (!DECL_EXTERNAL (n->decl) && !DECL_EXTERNAL (decl)))
 			 && DECL_SAVED_TREE (decl) && DECL_INITIAL (decl) && DECL_INTERFACE_KNOWN (decl));
     }
+  /* The globals that wrapup_namespace_globals has nothing left to do for.  */
+  unsigned kept = 0;
+  for (unsigned i = 0; i < vec_safe_length (static_decls); i++)
+    {
+      tree decl = (*static_decls)[i];
+      varpool_node *v = VAR_P (decl) ? varpool_node::get (decl) : NULL;
+      if (VAR_P (decl) && !(v && v->definition && DECL_SIZE (decl) && !DECL_EXTERNAL (decl)))
+	(*static_decls)[kept++] = decl;
+      else if (HAS_DECL_ASSEMBLER_NAME_P (decl))
+	DECL_DEFER_OUTPUT (decl) = 0;
+    }
+  vec_safe_truncate (static_decls, kept);
+  symtab_sleep ();
   at_eof = 2;
   process_and_check_pending_immediate_escalating_fns ();
   at_eof = 0;
@@ -336,9 +363,77 @@ leave_unknown_functions (void)
     last->next = NULL;
 }
 
+/* Functions of headers that nothing knows sleep: a layer takes them out of the
+   list of symbols once, so that no compiler walks over them.  The first one
+   that wants to use such a function wakes it.  It points to itself.  */
+
+static bool stay_asleep;
+static auto_vec<symtab_node *> sleepers;
+
+void
+symtab_wake_1 (symtab_node *node)
+{
+  if (stay_asleep)
+    return;
+  node->previous = NULL;
+  node->next = symtab->nodes;
+  if (symtab->nodes)
+    symtab->nodes->previous = node;
+  symtab->nodes = node;
+  symtab->cgraph_count++;
+}
+
+static bool
+can_sleep_p (symtab_node *node)
+{
+  return unknown_function_p (node) && node->definition && !node->analyzed
+	 && (DECL_EXTERNAL (node->decl) ? DECL_DECLARED_INLINE_P (node->decl)
+	     : DECL_COMDAT (node->decl))
+	 && DECL_ASSEMBLER_NAME_SET_P (node->decl) && !node->needed_p ();
+}
+
+void
+symtab_sleep (void)
+{
+  symtab_node *next;
+  for (symtab_node *node = symtab->first_symbol (); node; node = next)
+    {
+      next = safe_as_a <symtab_node *> (node->next);
+      bool sleeps = can_sleep_p (node);
+      if (sleeps && node->same_comdat_group)
+	for (symtab_node *n = node->same_comdat_group; n != node && sleeps;
+	     n = n->same_comdat_group)
+	  sleeps = can_sleep_p (n);
+      if (!sleeps)
+	continue;
+      if (node->previous)
+	node->previous->next = node->next;
+      else
+	symtab->nodes = next;
+      if (node->next)
+	node->next->previous = node->previous;
+      node->next = NULL;
+      node->previous = node;
+      sleepers.safe_push (node);
+      symtab->cgraph_count--;
+    }
+}
+
+/* For work that looks for functions in the list.  */
+
+void
+symtab_wake_all (void)
+{
+  for (symtab_node *node : sleepers)
+    if (node->previous == node)
+      symtab_wake_1 (node);
+}
+
 static void\nanalyze_functions (bool first_time)\n{'''),
+     ('static void\nenqueue_node (symtab_node *node)\n{\n', 'extern void symtab_wake_1 (symtab_node *);\n\nstatic void\nenqueue_node (symtab_node *node)\n{\n  if (node->previous == node)\n    symtab_wake_1 (node);\n'),
+     ('  build_type_inheritance_graph ();\n', '  if (!symtab_prepare_hook || optimize) /* else nothing asks for it */\n    build_type_inheritance_graph ();\n'),
      ('  if (symtab->dump_file)\n    fprintf (symtab->dump_file, "\\nRemoving unused symbols:");\n',
-      '  if (first_time && symtab_prepare_hook && !optimize && !symtab->dump_file)\n    leave_unknown_functions ();\n\n  if (symtab->dump_file)\n    fprintf (symtab->dump_file, "\\nRemoving unused symbols:");\n'))
+      '  if (first_time && symtab_prepare_hook && !optimize && !symtab->dump_file)\n    leave_unknown_functions (), stay_asleep = true;\n\n  if (symtab->dump_file)\n    fprintf (symtab->dump_file, "\\nRemoving unused symbols:");\n'))
 edit('gcc/cp/parser.cc',
      ('/* Parse an init-declarator.\n', '''/* In header mode: the main file has functions of headers from their names on, each with its new body.  */
 

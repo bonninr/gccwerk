@@ -4,6 +4,8 @@
 
 /* True between the pragma that ends a layer and the next request.  */
 extern bool resident_at_step;
+/* In a process of a server.  A file with an error compiles again without it, and that one writes the messages.  */
+extern bool resident_active;
 /* Registers the pragma if a server started this process.  */
 extern void resident_init (void);
 /* Reports the layer and waits.  Returns true in a process with more to parse.  */
