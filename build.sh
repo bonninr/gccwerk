@@ -101,6 +101,8 @@ else
   cp -a "$cross/$host/include/." "$own/include/"
   for d in lib lib64; do [ ! -d "$cross/$host/$d" ] || [ -L "$cross/$host/$d" ] || { mkdir -p "$own/$d"; cp -a "$cross/$host/$d/." "$own/$d/"; }; done
   cp -a -n "$cross/lib/gcc/." "$own/lib/gcc/"
+  # This GCC looks for libraries in the folder of the ABI, and the one from here writes them to lib.
+  [ $cpu != riscv64 ] || [ -e "$own/lib64/lp64d" ] || { mkdir -p "$own/lib64"; ln -s ../lib "$own/lib64/lp64d"; }
   CXX=$host-g++${CROSS_VERSION-}
 fi
 rm -rf "$own"/share "$own"/libexec/gcc/*/*/install-tools "$own"/lib/gcc/*/*/install-tools; find "$own" -name '*.la' -delete

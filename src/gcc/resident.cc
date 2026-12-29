@@ -364,7 +364,7 @@ resident_skip (tree decl)
   static const bool show = getenv ("GCCPLUS_PENDING");
   if (show && decl && DECL_P (decl))
     fprintf (stderr, "pending unit %d eof %d explicit %d known %d initial %d: %s\n", unit, at_eof, DECL_LANG_SPECIFIC (decl) && DECL_TEMPLATE_INFO (decl) && DECL_EXPLICIT_INSTANTIATION (decl), DECL_INTERFACE_KNOWN (decl), DECL_INITIAL (decl) != NULL_TREE, IDENTIFIER_POINTER (DECL_ASSEMBLER_NAME (decl)));
-  if (unit < 0 || !claims || optimize || !at_eof || !decl || TREE_CODE (decl) != FUNCTION_DECL
+  if (unit < 0 || !claims || optimize || seen_error () || !at_eof || !decl || TREE_CODE (decl) != FUNCTION_DECL
       || !DECL_TEMPLOID_INSTANTIATION (decl)
       || (!resident_function_mode && (DECL_EXPLICIT_INSTANTIATION (decl) || DECL_INTERFACE_KNOWN (decl)))
       || !TREE_PUBLIC (decl) || DECL_IMMEDIATE_FUNCTION_P (decl) || undeduced_auto_decl (decl)
@@ -1222,6 +1222,11 @@ void
 resident_prepare_symbols (void)
 {
   stamp ("analysis");
+  /* The analysis would claim functions that this process does not write.  */
+  if (unit >= 0 && seen_error ())
+    {
+      whole_file ("an error");
+    }
   if (unit >= 0 && !seen_error ())
     check_nothrow ();
   if (!resident_function_mode || seen_error ())

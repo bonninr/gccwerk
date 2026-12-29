@@ -1298,7 +1298,11 @@ static bool build() {
     vector<size_t> more = users_of_missing(log, bodies);
     if (more.empty() && !bodies) break;
     if (bodies) new_bodies(loaded, true);
-    if (g.verbose) g.say += format("%zu files compile again for functions that are missing\n", more.size());
+    if (g.verbose) {
+      g.say += format("%zu files compile again for functions that are missing\n", more.size());
+      for (size_t i : more) g.say += "  " + g.files[i].path + "\n";
+      for (size_t at = 0, n = 0; n < 8 && (at = log.find("undefined symbol: ", at)) != log.npos; ++n) at += 18, g.say += "  " + log.substr(at, log.find('\n', at) - at) + "\n";
+    }
     if (!more.empty() && !compile(more, true)) return false;
     log.clear(), ok = link_program(log);
   }

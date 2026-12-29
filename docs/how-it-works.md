@@ -6,7 +6,9 @@
 
 The server starts one GCC and lets it parse the headers that several files include. This happens in layers: system headers first, then the headers of the project in groups. Each layer is a process, forked from the one below it, that waits with everything parsed.
 
-To compile a file, the last layer forks. The child has all declarations in memory and reads only the source file. After a header changed, the layers from that header on load again, and the ones below stay.
+To compile a file, the last layer forks. The child has all declarations in memory and reads only the source file. After a header changed, the layers from that header on load again, and the ones below stay. In a full build, a file starts as soon as the layer with its last shared header is ready.
+
+Most functions of the headers are not used in a given file. The layer takes these out of the lists that GCC walks for each file, and the first use puts a function back. Memory that a compiler writes to comes from large pages of its own, so that it copies few pages of the layer.
 
 Some headers have an error without the text before them. While a layer loads, a copy of the process waits a few headers behind. When a header has an error, that copy goes on without it. The files that need such a header read it themselves.
 
@@ -32,4 +34,4 @@ For a new body of a function in a header, the last layer forks a compiler that r
 
 ## Changes to GCC
 
-`src/gcc/apply.py` adds hooks to ten files of GCC, and `src/gcc/resident.cc` has the code behind them. Without the server, this GCC works like the original.
+`src/gcc/apply.py` adds hooks to 14 files of GCC, and `src/gcc/resident.cc` has the code behind them. Without the server, this GCC works like the original.
