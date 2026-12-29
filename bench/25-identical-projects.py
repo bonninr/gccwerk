@@ -1,5 +1,5 @@
 """Times gccplus -identical and the unpatched GCC on whole projects, full builds and edits of one file, both with mold, and compares all objects.
-Usage: 25-identical-projects.py GCCPLUS CC1PLUS LEVEL project..."""
+Usage: 25-identical-projects.py GCCPLUS CC1PLUS LEVEL project... (J: jobs)"""
 import concurrent.futures, glob, importlib.util, os, random, re, shutil, signal, statistics, subprocess, sys, time
 here = os.path.dirname(os.path.abspath(__file__))
 spec = importlib.util.spec_from_file_location('identical', here + '/22-identical.py')
@@ -7,7 +7,7 @@ identical = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(identical)
 gccplus, cc1, level = sys.argv[1], sys.argv[2], sys.argv[3]
 env = dict(identical.env, GCCPLUS_CC1=cc1)
-threads = os.cpu_count()
+threads = int(os.environ.get('J', os.cpu_count()))
 signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))  # puts the edited file back
 
 
@@ -21,6 +21,9 @@ for project in sys.argv[4:]:
     folder, flags, patterns = identical.projects[project]
     flags = [*flags.split(), *level.split(), '-w', '-fPIC']
     files = [f for p in patterns for f in sorted(glob.glob(p, root_dir=folder, recursive=True)) if not re.search('_test|bench|java|port/win|fuzz|third-party|edited_|tools/|db_stress', f)]
+    if project == 'rocksdb':  # the library and one program
+        files = subprocess.run(['bash', here + '/03-rocksdb.sh', 'files'], env=env, capture_output=True, text=True).stdout.split()
+        flags = subprocess.run(['bash', here + '/03-rocksdb.sh', 'flags'], env=env, capture_output=True, text=True).stdout.split() + ['-fPIC']
     out = f'/tmp/identical-{project}'
     shutil.rmtree(out, ignore_errors=True)
     os.makedirs(out + '/plain')
@@ -44,7 +47,7 @@ for project in sys.argv[4:]:
     if failed:
         print('do not compile with GCC:', sorted(failed)[:9])
         files = [f for f in files if f not in failed]
-    ours = [gccplus, '-identical', '-v', '-objdir', out + '/o', '-o', out + '/ours.so', '--', *flags, '-shared', *files]
+    ours = [gccplus, '-identical', '-v', '-j', str(threads), '-objdir', out + '/o', '-o', out + '/ours.so', '--', *flags, '-shared', *files]
     mine, p = run(ours, folder)
     wrong = [files[i] for i in range(len(files)) if not compare(i)]
     print(f'{project} {level}: {len(files)} files, full build {mine:.1f} s, plain GCC {theirs:.1f} s, exit {p.returncode}, {len(wrong)} objects differ {wrong[:5]}', flush=True)

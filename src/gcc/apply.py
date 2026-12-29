@@ -854,6 +854,29 @@ open_file (_cpp_file *file)
 static bool
 open_file_1 (_cpp_file *file)
 {
+'''),
+     ('_cpp_file *\n_cpp_find_file (cpp_reader *pfile, const char *fname, cpp_dir *start_dir,\n		int angle_brackets, _cpp_find_file_kind kind, location_t loc)\n{\n', '''static _cpp_file *find_file_1 (cpp_reader *, const char *, cpp_dir *, int,
+				_cpp_find_file_kind, location_t);
+
+/* The list also says if the main file is included again.  */
+_cpp_file *
+_cpp_find_file (cpp_reader *pfile, const char *fname, cpp_dir *start_dir,
+		int angle_brackets, _cpp_find_file_kind kind, location_t loc)
+{
+  _cpp_file *file = find_file_1 (pfile, fname, start_dir, angle_brackets,
+				 kind, loc);
+  if (inputs && file && file == pfile->main_file)
+    {
+      fprintf (inputs, "=%s\\n", file->path);
+      fflush (inputs);
+    }
+  return file;
+}
+
+static _cpp_file *
+find_file_1 (cpp_reader *pfile, const char *fname, cpp_dir *start_dir,
+	     int angle_brackets, _cpp_find_file_kind kind, location_t loc)
+{
 '''))
 
 # A compiler that waits below the last #include of its file, see resident_wait in resident.cc

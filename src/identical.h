@@ -19,6 +19,8 @@ struct Waiting {
   pid_t pid = 0;
   int fd = -1;
   unsigned used = 0;
+  bool starting = false; // has not said yet that it waits
+  timespec began{};
   vector<Input> inputs; // read above the split
   string messages;      // of the compiler for that part
 };
@@ -28,6 +30,8 @@ struct Unit {
   bool built = false;
   uint64_t text = 0, object = 0; // of the source and of the object
   bool whole = false;            // cannot wait
+  bool itself = false;           // includes itself, so it cannot wait after any edit
+  unsigned edited = 0;           // the build that saw the last edit
   Waiting waiting;
   string messages, why; // it cannot wait
   double cpu = 0;
@@ -66,14 +70,17 @@ static bool settled(const string &path, const timespec &start) {
          std::pair(r.change.tv_sec, r.change.tv_nsec) < std::pair(start.tv_sec, start.tv_nsec);
 }
 // Reads the list of a compiler that started at START. False if a file changed since, so that it is not known what was read.
-static bool read_inputs(const string &list, const timespec &start, vector<Input> &inputs) {
+// SOURCE is the file that a compiler waits in: its text may change, unless it also includes itself.
+static bool read_inputs(const string &list, const timespec &start, vector<Input> &inputs, const string &source = "", bool *itself = nullptr) {
   string text;
   if (!read_file(list, text)) return false;
+  int opened = 0;
   std::set<string> known;
   for (auto &i : inputs) known.insert(i.path);
   for (size_t at = 0, e; (e = text.find('\n', at)) != text.npos; at = e + 1) {
     const string path = text.substr(at + 1, e - at - 1);
-    if (path.empty() || !known.insert(path).second) continue;
+    if (!source.empty() && (text[at] == '=' || path == source) && opened++) return *itself = true, false;
+    if (path.empty() || path == source || !known.insert(path).second) continue;
     const uint64_t key = look(path).key;
     if ((text[at] == '+') != (key != 0) || !settled(path, start)) return false;
     inputs.push_back({path, key});
@@ -210,8 +217,8 @@ static string hear(int fd) {
   return room;
 }
 
-// Starts a compiler that reads the headers and waits.
-static bool wait_below_includes(size_t i) {
+// Starts a compiler that reads the headers and then waits.
+static bool start_waiting(size_t i) {
   Unit &u = units[i];
   stop(u);
   string text;
@@ -227,25 +234,31 @@ static bool wait_below_includes(size_t i) {
   if (!place) return false;
   int both[2];
   if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, both)) return false;
-  const string list = object(i, ".list"), log = object(i, ".log");
+  const string list = object(i, ".wait.list");
   unlink(list.c_str());
-  const timespec began = clock_of_files();
-  const int messages = new_file(log);
+  u.waiting.began = clock_of_files();
+  const int messages = new_file(object(i, ".wait.log"));
   vector<string> cc = u.compiler;
   cc.push_back("-o"), cc.push_back(object(i, ".s"));
   string as;
   for (auto &w : u.assembler) as += w + "\n";
   u.waiting.pid = start(cc, -1, -1, messages, {"GCCPLUS_INPUTS=" + list, format("GCCPLUS_SPLIT=%d %zu", first_fd, place), "GCCPLUS_AS=" + as}, both[1]);
-  u.waiting.fd = both[0];
+  u.waiting.fd = both[0], u.waiting.starting = true;
   close(both[1]), close(messages);
-  const string answer = hear(both[0]);
+  return u.waiting.pid > 0;
+}
+// Whether it waits now, with everything that it read as it is on disk.
+static bool finish_waiting(size_t i) {
+  Unit &u = units[i];
+  u.waiting.starting = false;
+  const string answer = hear(u.waiting.fd);
   bool good = answer.starts_with("W");
   u.why = good ? "" : "no place to wait: " + answer;
-  if (good && !read_inputs(list, began, u.waiting.inputs)) good = false, u.why = "a header changed meanwhile";
+  if (!good) u.whole = true;
+  // The compiler compares the text of the source itself, up to the split.
+  if (good && !read_inputs(object(i, ".wait.list"), u.waiting.began, u.waiting.inputs, g.sources[i], &u.itself)) good = false, u.why = u.itself ? "it includes itself" : "a header changed meanwhile";
   for (auto &in : u.waiting.inputs) if (look(in.path).clock) good = false, u.why = in.path + " has the date or time"; // __TIME__ would be that of the start
-  // The text of the source itself is compared by the compiler, up to the split.
-  std::erase_if(u.waiting.inputs, [&](const Input &in) { return in.path == g.sources[i]; });
-  read_file(log, u.waiting.messages);
+  read_file(object(i, ".wait.log"), u.waiting.messages);
   if (!good) stop(u);
   return good;
 }
@@ -287,11 +300,12 @@ static bool compile_one(size_t i, bool edited, bool &changed) {
   const uint64_t text = look(g.sources[i]).key;
   vector<Input> inputs;
   bool certain = false, good = false, done = false;
+  if (u.waiting.starting && !(edited && finish_waiting(i))) stop(u);
   if (u.waiting.pid && !same(u.waiting.inputs)) stop(u);
   if (!look(g.sources[i]).clock && !g.once) {
     if (u.waiting.pid) done = rest(i, inputs, certain, good);
     if (!done && edited && !u.whole) {
-      if (wait_below_includes(i)) done = rest(i, inputs, certain, good);
+      if (start_waiting(i) && finish_waiting(i)) done = rest(i, inputs, certain, good);
       else u.whole = true;
     }
   }
@@ -325,7 +339,7 @@ static bool build() {
     Unit &u = units[i];
     if (u.built && same(u.inputs)) continue;
     todo.push_back(i);
-    if (!first && look(g.sources[i]).key != u.text) edited[i] = own++ < most_waiting, u.whole = false;
+    if (!first && look(g.sources[i]).key != u.text) edited[i] = own++ < most_waiting, u.whole = u.itself, u.edited = g.round;
   }
   // Room for new ones: those that waited longest end
   vector<Unit *> all;
@@ -380,6 +394,33 @@ static bool build() {
   return ok;
 }
 static void end() { for (auto &u : units) stop(u); }
+
+// After the answer: compilers for the files that are likely to change next. These are the ones that changed last, also before
+// this server started. A new call does not have to wait for them.
+static void prepare() {
+  if (units.empty()) return;
+  ++g.round;
+  size_t count = 0;
+  for (auto &u : units) count += u.waiting.pid != 0;
+  vector<timespec> times(units.size());
+  for (size_t i = 0; i < units.size(); ++i) {
+    struct stat s;
+    if (!stat(g.sources[i].c_str(), &s)) times[i] = s.st_mtim;
+  }
+  auto sorted = times;
+  std::nth_element(sorted.begin(), sorted.begin() + sorted.size() / 2, sorted.end(), [](auto &a, auto &b) { return a.tv_sec < b.tv_sec; });
+  const time_t usual = sorted[sorted.size() / 2].tv_sec; // a checkout gives all files about the same time
+  vector<size_t> next;
+  for (size_t i = 0; i < units.size(); ++i)
+    if (const Unit &u = units[i]; !u.waiting.pid && !u.whole && u.built && (u.edited || times[i].tv_sec > usual + 60) && !look(g.sources[i]).clock) next.push_back(i);
+  std::sort(next.begin(), next.end(), [&](size_t a, size_t b) {
+    if (units[a].edited != units[b].edited) return units[a].edited > units[b].edited;
+    return std::pair(times[a].tv_sec, times[a].tv_nsec) > std::pair(times[b].tv_sec, times[b].tv_nsec);
+  });
+  const size_t most = std::min<size_t>(most_waiting, std::max(1u, g.jobs / 2));
+  for (size_t k = 0, started = 0; k < next.size() && count < most_waiting && started < most && memory_left(); ++k)
+    if (start_waiting(next[k])) ++count, ++started;
+}
 
 // Options that write other files next to the object, or read some.
 static const char *unsupported() {

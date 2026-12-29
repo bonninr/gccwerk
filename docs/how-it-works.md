@@ -38,6 +38,6 @@ For a new body of a function in a header, the last layer forks a compiler that r
 
 ## Identical objects
 
-With `-identical`, every object has the same bytes as the one from plain GCC 16.2. Files share nothing, and each compiler gets the command that `g++` prints. The first edit of a file starts a compiler that reads the file up to a line below its last `#include` and waits there. For this edit and the next ones, a fork of it reads the rest.
+With `-identical`, every object has the same bytes as the one from plain GCC 16.2. Files share nothing, and each compiler gets the command that `g++` prints. The first edit of a file starts a compiler that reads the file up to a line below its last `#include` and waits there. For this edit and the next ones, a fork of it reads the rest. After each build, the server also starts compilers for the files that changed last, so that they already wait when the next edit comes.
 
-The server knows all files that a compiler read, and all places where it looked for a header in vain. If one of them changes, or the text above the waiting place, the file compiles from the start. So does a file that uses the date or the time.
+The server knows all files that a compiler read, and all places where it looked for a header in vain. If one of them changes, or the text above the waiting place, the file compiles from the start. So does a file that uses the date or the time, or that includes itself.

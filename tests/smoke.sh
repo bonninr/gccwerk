@@ -53,8 +53,30 @@ same() { # name, flags
 for level in "-O0 -g" -O2; do
   same "build $level" $level
   for n in 1 2 3; do echo "int added_${level//[^0-9]/}_$n() { return $n; }" >> b.cc; same "edit $n $level" $level; done
-  grep -q '1 compilers wait' log || { bad=1; echo "WRONG: no compiler waits"; cat log; }
+  grep -q '[1-9][0-9]* compilers wait' log || { bad=1; echo "WRONG: no compiler waits"; cat log; }
   sed -i 's/T r{};/T r{}; r += T{};/' h.h; same "header edit $level" $level
   "$G" -stop -objdir same.o -- a.cc > /dev/null 2>&1; rm -rf same.o
 done
+# A file that includes itself: the text below its includes counts above them too
+cat > s.cc <<'H'
+#ifndef INSIDE
+#define INSIDE
+#include <vector>
+#define ITEM(n) int before_##n = n;
+#include "s.cc"
+#undef ITEM
+#include <string>
+int last;
+#else
+ITEM(1)
+#endif
+H
+c=0
+for n in 1 2 3; do
+  timeout "${LIMIT:-60}" "$G" -identical -v -objdir self.o -o self -- -std=c++20 -shared -fPIC s.cc > log 2>&1 || c=1
+  "$P" -std=c++20 -fPIC -c s.cc -o plain.o && cmp plain.o self.o/0.o >> log 2>&1 || c=9
+  sed -i "s/^ITEM.*/ITEM(1$n)/" s.cc
+done
+"$G" -stop -objdir self.o -- s.cc > /dev/null 2>&1
+if [ $c = 0 ]; then echo "ok: identical, file that includes itself"; else bad=1; echo "WRONG: identical, file that includes itself"; head -c 3000 log; fi
 exit $bad

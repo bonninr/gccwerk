@@ -1592,6 +1592,7 @@ int main(int argc, char **argv) {
     g.verbose = r[1] == 'v', g.say.clear();
     bool ok = g.identical ? identical::build() : build();
     send_all(c, (ok ? "0" : "1") + g.say), close(c);
-    if (ok && !g.identical) refresh();
+    if (g.identical) identical::prepare();
+    else if (ok) refresh();
   }
 }
