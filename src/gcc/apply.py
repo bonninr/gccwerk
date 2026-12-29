@@ -716,3 +716,82 @@ cp_parser_skip_old_body (cp_parser *parser, cp_decl_specifier_seq *specs,
 		resident_edited (decl);
 	    }
 '''))
+# Pages that a compiler does not write to stay shared with the layer
+edit('gcc/gimplify.cc',
+     ('void\ngimplify_type_sizes (tree type, gimple_seq *list_p)\n{\n  if (type == NULL || type == error_mark_node)\n    return;\n',
+      '''/* True if there is nothing to do for the sizes of the main variant TYPE and its
+   variants: all are constants, and the same.  */
+
+static bool
+constant_type_sizes_p (tree type)
+{
+  auto constant = [] (tree t) { return !t || TREE_CODE (t) == INTEGER_CST; };
+  if (!TYPE_SIZE (type) || !constant (TYPE_SIZE (type))
+      || !constant (TYPE_SIZE_UNIT (type)))
+    return false;
+  bool range = false;
+  switch (TREE_CODE (type))
+    {
+    case INTEGER_TYPE:
+    case ENUMERAL_TYPE:
+    case BOOLEAN_TYPE:
+      range = true;
+      if (!constant (TYPE_MIN_VALUE (type)) || !constant (TYPE_MAX_VALUE (type)))
+	return false;
+      break;
+    case ARRAY_TYPE:
+      {
+	tree element = TYPE_MAIN_VARIANT (TREE_TYPE (type));
+	tree domain = TYPE_DOMAIN (type);
+	if (!TYPE_SIZES_GIMPLIFIED (element) && !constant_type_sizes_p (element))
+	  return false;
+	if (domain && !TYPE_SIZES_GIMPLIFIED (TYPE_MAIN_VARIANT (domain))
+	    && !constant_type_sizes_p (TYPE_MAIN_VARIANT (domain)))
+	  return false;
+	break;
+      }
+    case RECORD_TYPE:
+    case UNION_TYPE:
+      /* A class of C++ has no member of variable size.  */
+      for (tree field = TYPE_FIELDS (type); field; field = DECL_CHAIN (field))
+	if (TREE_CODE (field) == FIELD_DECL
+	    && (!constant (DECL_FIELD_OFFSET (field))
+		|| !constant (DECL_SIZE (field))
+		|| !constant (DECL_SIZE_UNIT (field))))
+	  return false;
+      break;
+    case POINTER_TYPE:
+    case REFERENCE_TYPE:
+      break;
+    default:
+      return false;
+    }
+  for (tree t = TYPE_NEXT_VARIANT (type); t; t = TYPE_NEXT_VARIANT (t))
+    if (TYPE_SIZE (t) != TYPE_SIZE (type)
+	|| TYPE_SIZE_UNIT (t) != TYPE_SIZE_UNIT (type)
+	|| (range && (TYPE_MIN_VALUE (t) != TYPE_MIN_VALUE (type)
+		      || TYPE_MAX_VALUE (t) != TYPE_MAX_VALUE (type))))
+      return false;
+  return true;
+}
+
+void
+gimplify_type_sizes (tree type, gimple_seq *list_p)
+{
+  if (type == NULL || type == error_mark_node)
+    return;
+  if (!TYPE_SIZES_GIMPLIFIED (TYPE_MAIN_VARIANT (type))
+      && constant_type_sizes_p (TYPE_MAIN_VARIANT (type)))
+    return;
+'''))
+edit('gcc/cgraphunit.cc',
+     ("	  && DECL_EXTERNAL (node->decl))\n	TREE_READONLY (node->decl) = 0;\n", "	  && DECL_EXTERNAL (node->decl) && TREE_READONLY (node->decl))\n	TREE_READONLY (node->decl) = 0;\n"),
+     ("      node->aux = NULL;\n    }\n  for (;node; node = safe_as_a<symtab_node *>(node->next))\n    node->aux = NULL;\n",
+      "      if (node->aux)\n	node->aux = NULL;\n    }\n  for (;node; node = safe_as_a<symtab_node *>(node->next))\n    if (node->aux)\n      node->aux = NULL;\n"))
+edit('gcc/ggc-page.cc',
+     ("  unsigned char order;\n", "  unsigned char order;\n\n  /* The process that allocated the page: 1 more than its parent.  */\n  unsigned process;\n"),
+     ("  entry->order = order;\n", "  entry->order = order;\n  entry->process = this_process;\n"),
+     ("  page_entry *pe = lookup_page_table_entry (p);\n  size_t order = pe->order;\n  size_t size = OBJECT_SIZE (order);\n\n  if (GATHER_STATISTICS)\n    ggc_free_overhead (p);\n",
+      "  page_entry *pe = lookup_page_table_entry (p);\n  if (pe->process != this_process)\n    return;\n  size_t order = pe->order;\n  size_t size = OBJECT_SIZE (order);\n\n  if (GATHER_STATISTICS)\n    ggc_free_overhead (p);\n"),
+     ("static unsigned long started_orders[2];", "static unsigned this_process;\nstatic unsigned long started_orders[2];"),
+     ("  use_large = true;\n", "  use_large = true;\n  this_process++;\n"))

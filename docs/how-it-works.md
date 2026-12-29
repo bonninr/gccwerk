@@ -34,4 +34,4 @@ For a new body of a function in a header, the last layer forks a compiler that r
 
 ## Changes to GCC
 
-`src/gcc/apply.py` adds hooks to 14 files of GCC, and `src/gcc/resident.cc` has the code behind them. Without the server, this GCC works like the original.
+`src/gcc/apply.py` adds hooks to 15 files of GCC, and `src/gcc/resident.cc` has the code behind them. Without the server, this GCC works like the original.
