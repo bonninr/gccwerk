@@ -796,6 +796,41 @@ edit('gcc/ggc-page.cc',
      ("static unsigned long started_orders[2];", "static unsigned this_process;\nstatic unsigned long started_orders[2];"),
      ("  use_large = true;\n", "  use_large = true;\n  this_process++;\n"))
 
+# The list of all files that a compiler looked for
+edit('libcpp/files.cc',
+     ('static bool\nopen_file (_cpp_file *file)\n{\n', '''static bool open_file_1 (_cpp_file *);
+static FILE *inputs;
+static bool inputs_asked;
+
+/* From now on the list goes to PATH.  */
+void
+cpp_list_inputs (const char *path)
+{
+  if (inputs)
+    fclose (inputs);
+  inputs = path ? fopen (path, "ae") : NULL;
+  inputs_asked = true;
+}
+
+static bool
+open_file (_cpp_file *file)
+{
+  const bool found = open_file_1 (file);
+  if (!inputs_asked)
+    cpp_list_inputs (getenv ("GCCPLUS_INPUTS"));
+  if (inputs)
+    {
+      fprintf (inputs, "%c%s\\n", found ? '+' : '-', file->path);
+      fflush (inputs);
+    }
+  return found;
+}
+
+static bool
+open_file_1 (_cpp_file *file)
+{
+'''))
+
 # A compiler that waits below the last #include of its file, see resident_wait in resident.cc
 edit('libcpp/lex.cc',
      ('      if (buffer->next_line < buffer->rlimit)\n	{\n	  _cpp_clean_line (pfile);\n	  return true;\n	}\n',

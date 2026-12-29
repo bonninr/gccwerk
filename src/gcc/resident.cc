@@ -652,13 +652,15 @@ ignore (cpp_reader *)
    of that, and waits.  For each request a fork of it reads the rest of the file as it is then.
 
    GCCPLUS_SPLIT has the number of a socket and the place where to split at the earliest.  The compiler says "W PLACE" when
-   it waits, or "N" if it cannot.  A request is the path of the object, and the answer "D STATUS": 0 for good, 77 if the
-   text above the split changed.  */
+   it waits, or "N" if it cannot.  A request has the paths of the object, the messages and the list of files that it looks
+   for from there on.  The answer is "D STATUS TIME": 0 for good, 77 if the text above the split changed, and the processor
+   time in microseconds.  */
 
 extern size_t cpp_split_at;
 extern bool cpp_split_now;
 extern size_t cpp_split_place (cpp_reader *);
 extern bool cpp_split_continue (cpp_reader *, const char *);
+extern void cpp_list_inputs (const char *);
 extern void (*written_hook) (void);
 static int split_fd = -1;
 
@@ -675,7 +677,7 @@ split_init (const char *how)
   if (sscanf (how, "%d %zu", &split_fd, &cpp_split_at) != 2)
     fatal_error (UNKNOWN_LOCATION, "bad %<GCCPLUS_SPLIT%>");
   unsetenv ("GCCPLUS_SPLIT");
-  prctl (PR_SET_PDEATHSIG, SIGKILL);
+  fcntl (split_fd, F_SETFD, FD_CLOEXEC);
   start_process ();
 }
 
@@ -766,13 +768,23 @@ resident_wait (void)
 	  if (!cpp_split_continue (parse_in, main_input_filename))
 	    _exit (77);
 	  global_dc->get_file_cache ().forcibly_evict_file (main_input_filename);
-	  split_assembler (xstrdup (text));
+	  char *object = xstrdup (text), *end = text + n, *log = text + strlen (text) + 1;
+	  if (log < end)
+	    {
+	      int f = open (log, O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0644);
+	      dup2 (f, 2);
+	      char *list = log + strlen (log) + 1;
+	      cpp_list_inputs (list < end ? xstrdup (list) : NULL);
+	    }
+	  split_assembler (object);
 	  return;
 	}
       int status = -1;
-      while (p > 0 && waitpid (p, &status, 0) < 0 && errno == EINTR)
+      rusage use = {};
+      while (p > 0 && wait4 (p, &status, 0, &use) < 0 && errno == EINTR)
 	;
-      snprintf (text, sizeof text, "D %d", WIFEXITED (status) ? WEXITSTATUS (status) : 1);
+      snprintf (text, sizeof text, "D %d %ld", WIFEXITED (status) ? WEXITSTATUS (status) : 1,
+		(long) ((use.ru_utime.tv_sec + use.ru_stime.tv_sec) * 1000000 + use.ru_utime.tv_usec + use.ru_stime.tv_usec));
       split_say (text);
     }
 }

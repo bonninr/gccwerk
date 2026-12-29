@@ -1,6 +1,6 @@
 // gccplus: fast C++ builds for quick iteration, made from GCC and mold.
 //
-//   gccplus [-j N] [-o app] [-objdir DIR] [-v] [-once] [-fresh] [-exact] -- <g++ flags> a.cc b.cc ... [libraries]
+//   gccplus [-j N] [-o app] [-objdir DIR] [-v] [-once] [-fresh] [-exact] [-identical] -- <g++ flags> a.cc b.cc ... [libraries]
 //   gccplus -stop [-objdir DIR]
 //
 // The first call starts a server. It keeps cc1plus processes in memory, called layers, that have parsed the shared
@@ -207,7 +207,7 @@ static struct {
   unsigned graph_state = 1, round = 1;
   std::unordered_set<string> words;                   // in the shared headers
   vector<string> link;
-  bool exact = false, optimised = false, relink = false;
+  bool exact = false, identical = false, optimised = false, relink = false;
   bool bodies = false; // bodies.o is part of the program
   struct Body { string hash; bool inlined; };
   std::map<string, Body> applied; // the functions in it. Files compile with them too, for what is inlined
@@ -1337,6 +1337,8 @@ static void refresh() {
   }
 }
 
+#include "identical.h"
+
 static void parse(const vector<string> &args) {
   size_t i = 0;
   for (; i < args.size() && args[i] != "--"; ++i) {
@@ -1349,6 +1351,7 @@ static void parse(const vector<string> &args) {
     else if (a == "-fresh") g.fresh = true;
     else if (a == "-stop") g.stop = true;
     else if (a == "-exact") g.exact = true;
+    else if (a == "-identical") g.identical = true;
     else if (a == "-version") puts("gccplus " GCCPLUS_VERSION ", made from GCC 16.2.0"), exit(0);
     else fprintf(stderr, "gccplus: unknown option %s\n", a.c_str()), exit(2);
   }
@@ -1408,11 +1411,12 @@ int main(int argc, char **argv) {
   if (const char *c = getenv("GCCPLUS_CXX")) g.gcc = c, g.libraries.clear();
   vector<string> args(argv + 1, argv + argc);
   parse(args);
-  if (!g.stop && g.sources.empty()) return fprintf(stderr, "usage: gccplus [-j N] [-o app] [-objdir DIR] [-v] [-once] [-fresh] [-exact] -- <g++ flags> a.cc b.cc ... [libraries]\n"), 2;
+  if (!g.stop && g.sources.empty()) return fprintf(stderr, "usage: gccplus [-j N] [-o app] [-objdir DIR] [-v] [-once] [-fresh] [-exact] [-identical] -- <g++ flags> a.cc b.cc ... [libraries]\n"), 2;
+  if (const char *f = g.identical ? identical::unsupported() : nullptr) return fprintf(stderr, "gccplus: -identical does not support %s\n", f), 2;
   fs::create_directories(g.objdir);
   if (g.once) {
     prepare();
-    bool ok = build();
+    bool ok = g.identical ? identical::build() : build();
     fputs(g.say.c_str(), stderr);
     drop_layers(0);
     return !ok;
@@ -1420,6 +1424,7 @@ int main(int argc, char **argv) {
   // The call without -v and -fresh: a server for other flags or files has to end.
   string call;
   for (auto &a : args) if (a != "-v" && a != "-fresh") call += a, call += '\0';
+  if (g.identical) call += identical::environment();
   sockaddr_un where{AF_UNIX, {}};
   const string name = g.objdir + "/server";
   if (name.size() >= sizeof where.sun_path) return fprintf(stderr, "gccplus: the name of the object directory is too long\n"), 2;
@@ -1452,12 +1457,12 @@ int main(int argc, char **argv) {
     string r = receive_all(c);
     if (r.size() < 2) { close(c); continue; }
     if (r[0] == 's' || r.substr(2) != call) {
-      drop_layers(0), unlink(name.c_str()), send_all(c, "?"), close(c);
+      identical::end(), drop_layers(0), unlink(name.c_str()), send_all(c, "?"), close(c);
       return 0;
     }
     g.verbose = r[1] == 'v', g.say.clear();
-    bool ok = build();
+    bool ok = g.identical ? identical::build() : build();
     send_all(c, (ok ? "0" : "1") + g.say), close(c);
-    if (ok) refresh();
+    if (ok && !g.identical) refresh();
   }
 }
