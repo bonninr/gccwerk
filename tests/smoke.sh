@@ -4,7 +4,7 @@ G=$(realpath "${1:-$(command -v gccplus)}"); D=$(mktemp -d); cd "$D" || exit 1; 
 trap '"$G" -stop -- a.cc b.cc > /dev/null 2>&1; rm -rf "$D"' EXIT
 b() { # expected exit code and output, name, what the messages contain
   timeout "${LIMIT:-60}" "$G" -v -o app -- -std=c++20 -pthread a.cc b.cc > log 2>&1; c=$?; r=$(./app 2>&1)
-  if [ "$c $r" = "$1" ] && grep -q -- "${3:-.}" log; then echo "ok: $2"; else bad=1; echo "WRONG: $2: got $c $r, expected $1"; head -c 3000 log; head -c 2000 gccplus.o/*.log; fi
+  if [ "$c $r" = "$1" ] && { [ -z "${3-}" ] || grep -q -- "$3" log; }; then echo "ok: $2"; else bad=1; echo "WRONG: $2: got $c $r, expected $1"; head -c 3000 log; head -c 2000 gccplus.o/*.log; fi
 }
 cat > h.h <<'H'
 #pragma once

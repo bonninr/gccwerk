@@ -11,7 +11,9 @@
 [![C++](https://img.shields.io/badge/C%2B%2B-98%20to%2026-00599C?logo=cplusplus&logoColor=white)](https://gcc.gnu.org/projects/cxx-status.html)
 [![platform](https://img.shields.io/badge/Linux-x86--64%20%7C%20arm64%20%7C%20more-555?logo=linux&logoColor=white)](docs/platforms.md)
 
-gccwerk is a fork of GCC for the edit and test cycle. It applies the ideas of [Clangwerk](https://github.com/bonninr/clangwerk) to GCC and builds RocksDB, a project of 337 files, **5 times faster** than standard GCC in debug mode. After you edit a function in one of its largest files, the new program is ready in **0.4 to 0.6 s**, **20 to 30 times faster** than with GCC.
+> **For optimized Clang, go to [Clangwerk](https://github.com/bonninr/clangwerk).** This repository is the version for GCC.
+
+gccwerk is a fork of GCC for the edit and test cycle. It applies the ideas of Clangwerk to GCC and builds RocksDB, a project of 337 files, **5 times faster** than standard GCC in debug mode. After you edit a function in one of its largest files, the new program is ready in **0.4 to 0.6 s**, **20 to 30 times faster** than with GCC.
 
 It consists of a patch to the C++ front end of GCC 16.2, a server that keeps parsed headers in memory between builds, and the [mold](https://github.com/rui314/mold) linker. You call it like a compiler, with your flags and all your source files. The program is called `gccplus`.
 
