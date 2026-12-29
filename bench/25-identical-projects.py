@@ -1,5 +1,5 @@
 """Times gccplus -identical and the unpatched GCC on whole projects, full builds and edits of one file, both with mold, and compares all objects.
-Usage: 25-identical-projects.py GCCPLUS CC1PLUS LEVEL project... (J: jobs)"""
+Usage: 25-identical-projects.py GCCPLUS CC1PLUS LEVEL project... (J: jobs, RECENT: the edited files changed before the build)"""
 import concurrent.futures, glob, importlib.util, os, random, re, shutil, signal, statistics, subprocess, sys, time
 here = os.path.dirname(os.path.abspath(__file__))
 spec = importlib.util.spec_from_file_location('identical', here + '/22-identical.py')
@@ -7,6 +7,7 @@ identical = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(identical)
 gccplus, cc1, level = sys.argv[1], sys.argv[2], sys.argv[3]
 env = dict(identical.env, GCCPLUS_CC1=cc1)
+PAUSE = 4
 threads = int(os.environ.get('J', os.cpu_count()))
 signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))  # puts the edited file back
 
@@ -47,6 +48,10 @@ for project in sys.argv[4:]:
     if failed:
         print('do not compile with GCC:', sorted(failed)[:9])
         files = [f for f in files if f not in failed]
+    chosen = random.Random(5).sample(range(len(files)), 5)
+    if os.environ.get('RECENT'):  # as if they were edited before the server started
+        for i in chosen:
+            os.utime(f'{folder}/{files[i]}')
     ours = [gccplus, '-identical', '-v', '-j', str(threads), '-objdir', out + '/o', '-o', out + '/ours.so', '--', *flags, '-shared', *files]
     mine, p = run(ours, folder)
     wrong = [files[i] for i in range(len(files)) if not compare(i)]
@@ -55,7 +60,8 @@ for project in sys.argv[4:]:
         print(p.stderr[-800:])
     times = {'first edit': [], 'later edits': [], 'plain GCC': []}
     try:
-        for i in random.Random(5).sample(range(len(files)), 5):
+        time.sleep(PAUSE)
+        for i in chosen:
             path = f'{folder}/{files[i]}'
             with open(path) as f:
                 text = f.read()
@@ -64,6 +70,7 @@ for project in sys.argv[4:]:
                     with open(path, 'w') as f:
                         f.write(text + f'\nint gccplus_edit_{n}(int x) {{ return x * {n + 3}; }}\n')
                     a, p = run(ours, folder)
+                    time.sleep(PAUSE)  # compilers that start ahead do not slow down plain GCC
                     t = time.time()
                     plain(files[i])
                     link()

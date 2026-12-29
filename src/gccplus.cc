@@ -458,9 +458,10 @@ static void read_notes(const string &path, vector<string> *direct = nullptr, con
     size_t tab = text.find('\t', at), e = text.find('\n', at);
     if (tab == text.npos || e == text.npos) break;
     const string from = whole_path(text.substr(at, tab - at)), to = whole_path(text.substr(tab + 1, e - tab - 1));
+    at = e + 1;
+    if (to.ends_with(".o.cc") && from.ends_with("/gccplus-main.cc")) continue; // the text of changed functions, under a new name each time
     if (direct && from == self) direct->push_back(to);
     if (g.graph[from].insert(to).second) ++g.graph_state;
-    at = e + 1;
   }
 }
 
