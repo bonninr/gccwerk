@@ -41,7 +41,7 @@ A dash means that the program did not build. Each edit changes the body of one f
 
 ## Quick start
 
-These commands are for Ubuntu 24.04. The build takes about 80 minutes of processor time, and the [platform guide](docs/platforms.md) covers other systems.
+These commands are for Ubuntu 24.04. The build takes about 2.5 hours of processor time, or 80 minutes with `--quick`, and the [platform guide](docs/platforms.md) covers other systems.
 
 ```sh
 sudo apt install g++ make m4 curl xz-utils bzip2 python3

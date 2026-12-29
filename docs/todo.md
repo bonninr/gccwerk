@@ -11,7 +11,7 @@ Performance comes first. These wait:
 - The test suite of RocksDB
 - Header edits in constructors, destructors and templates compile whole files
 - Line numbers of header functions below an edit are old until the headers load again
-- Files could start to compile while headers still load
 - A comment in a header of RocksDB compiles 211 files
 - Kernel time is a quarter of the CPU time of a full build of RocksDB, for forks and page faults
-- The compiler with profile-guided optimisation needs a new build after each change of `resident.cc`. It saves 5 to 10 % of the CPU time of Jolt Physics
+- With -g, the values of unused constants in class templates are missing from the debug information (`static const int` members, two in `block_based_table_builder.cc` of RocksDB)
+- Packages for RISC-V, POWER, IBM Z and LoongArch have a compiler without a profile, as it is built on another processor
