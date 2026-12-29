@@ -207,6 +207,8 @@ edit('gcc/cgraph.cc',
 edit('gcc/symtab.cc',
      ('  symtab->unregister (this);\n', '  extern void symtab_wake_1 (symtab_node *);\n  if (previous == this)\n    symtab_wake_1 (this);\n  symtab->unregister (this);\n'),
      ('symtab_node::create_reference (symtab_node *referred_node,\n			       enum ipa_ref_use use_type, gimple *stmt)\n{\n', 'symtab_node::create_reference (symtab_node *referred_node,\n			       enum ipa_ref_use use_type, gimple *stmt)\n{\n  extern void symtab_wake_1 (symtab_node *);\n  if (referred_node->previous == referred_node)\n    symtab_wake_1 (referred_node);\n'))
+edit('gcc/varpool.cc',
+     ('  gcc_checking_assert (VAR_P (decl));\n  if (node)\n    return node;\n', '  gcc_checking_assert (VAR_P (decl));\n  extern void symtab_wake_1 (symtab_node *);\n  if (node && node->previous == node)\n    symtab_wake_1 (node);\n  if (node)\n    return node;\n'))
 edit('gcc/cp/pt.cc',
      ('#include "gcc-rich-location.h"\n', '#include "gcc-rich-location.h"\n#include "resident.h"\n'),
      ('	  bool complete = tinst_complete_p (tinst);\n', '	  bool complete = tinst_complete_p (tinst) || resident_skip (tinst->maybe_get_node ());\n'))
@@ -217,15 +219,11 @@ edit('gcc/cp/decl2.cc',
    functions.  Members of classes that are no templates keep their linkage open, as it can depend on where the key method
    is.  */
 
-/* The deferred functions that have nothing left to do for c_parse_final_cleanups, by place.  */
-static auto_vec<bool> settled;
 extern void symtab_sleep (void);
-#define SETTLED(I) ((I) < settled.length () && settled[I] && !resident_bodies_mode)
 
 void
 resident_prepare_functions (void)
 {
-  static unsigned ready = 0;
   symtab_node *node;
   /* The virtual tables that no key method decides about, which instantiates the functions in them.  */
   at_eof = 1;
@@ -252,15 +250,17 @@ resident_prepare_functions (void)
     if (!is_a <varpool_node *> (node) || !DECL_HARD_REGISTER (node->decl))
       DECL_ASSEMBLER_NAME (node->decl);
   at_eof = 1;
-  for (; ready < vec_safe_length (deferred_fns); ready++)
+  for (unsigned i = 0; i < vec_safe_length (deferred_fns); i++)
     {
-      tree decl = (*deferred_fns)[ready];
+      tree decl = (*deferred_fns)[i];
       if (!DECL_SAVED_TREE (decl) || !DECL_INITIAL (decl))
 	continue;
       if (!DECL_INTERFACE_KNOWN (decl) && !DECL_TEMPLOID_INSTANTIATION (decl)
 	  && !(DECL_DECLARED_INLINE_P (decl) && DECL_NONGNU_INLINE_P (decl) && TREE_PUBLIC (decl)))
 	continue;
       import_export_decl (decl);
+      if (TREE_ASM_WRITTEN (decl)) /* its clones have the code */
+	continue;
       cgraph_node *n = cgraph_node::get_create (decl);
       if (DECL_NOT_REALLY_EXTERN (decl) && DECL_COMDAT (decl) && n->definition)
 	{
@@ -273,18 +273,36 @@ resident_prepare_functions (void)
 	      next->call_for_symbol_thunks_and_aliases (clear_decl_external, NULL, true);
 	}
     }
-  for (unsigned i = settled.length (); i < ready; i++)
+  /* What c_parse_final_cleanups has nothing left to do for goes from its lists.  */
+  unsigned kept = 0;
+  for (unsigned i = 0; i < vec_safe_length (deferred_fns); i++)
     {
       tree decl = (*deferred_fns)[i];
       cgraph_node *n = cgraph_node::get (decl);
       if (n && n->cpp_implicit_alias)
 	n = n->get_alias_target ();
-      settled.safe_push (n && n->definition
-			 && (DECL_REALLY_EXTERN (decl) || (!DECL_EXTERNAL (n->decl) && !DECL_EXTERNAL (decl)))
-			 && DECL_SAVED_TREE (decl) && DECL_INITIAL (decl) && DECL_INTERFACE_KNOWN (decl));
+      if (!DECL_SAVED_TREE (decl) || !DECL_INITIAL (decl) || !DECL_INTERFACE_KNOWN (decl)
+	  || !(TREE_ASM_WRITTEN (decl)
+	       || (n && n->definition
+		   && (DECL_REALLY_EXTERN (decl) || (!DECL_EXTERNAL (n->decl) && !DECL_EXTERNAL (decl))))))
+	(*deferred_fns)[kept++] = decl;
     }
-  /* The globals that wrapup_namespace_globals has nothing left to do for.  */
-  unsigned kept = 0;
+  vec_safe_truncate (deferred_fns, kept);
+  kept = 0;
+  for (unsigned i = 0; i < vec_safe_length (pending_statics); i++)
+    {
+      tree decl = (*pending_statics)[i];
+      varpool_node *v = varpool_node::get (decl);
+      /* A member that is only declared: its definition does not come by this list, except in templates.  */
+      if (v && v->definition ? DECL_EXTERNAL (decl) || !DECL_SIZE (decl)
+	  : !(DECL_IN_AGGR_P (decl) && !DECL_TEMPLATE_INFO (decl)))
+	(*pending_statics)[kept++] = decl;
+      else
+	DECL_DEFER_OUTPUT (decl) = 0;
+    }
+  vec_safe_truncate (pending_statics, kept);
+  /* The same for wrapup_namespace_globals.  */
+  kept = 0;
   for (unsigned i = 0; i < vec_safe_length (static_decls); i++)
     {
       tree decl = (*static_decls)[i];
@@ -306,8 +324,8 @@ resident_prepare_functions (void)
      ('	      if (node->cpp_implicit_alias)\n		node = node->get_alias_target ();\n\n	      node->call_for_symbol_thunks_and_aliases (clear_decl_external,\n							NULL, true);\n',
       '	      if (node->cpp_implicit_alias)\n		node = node->get_alias_target ();\n\n	      if (!DECL_EXTERNAL (decl) && !DECL_EXTERNAL (node->decl) && node->definition)\n		continue; /* done in resident_prepare_functions */\n	      node->call_for_symbol_thunks_and_aliases (clear_decl_external,\n							NULL, true);\n'))
 edit('gcc/cp/decl2.cc',
-     ('      FOR_EACH_VEC_SAFE_ELT (deferred_fns, i, decl)\n	{\n', '      FOR_EACH_VEC_SAFE_ELT (deferred_fns, i, decl)\n	{\n	  if (SETTLED (i))\n	    continue;\n'),
-     ('  FOR_EACH_VEC_SAFE_ELT (deferred_fns, i, decl)\n    {\n', '  FOR_EACH_VEC_SAFE_ELT (deferred_fns, i, decl)\n    {\n      if (SETTLED (i))\n	continue;\n'),
+     ('	  if (consteval_only_p (decl)\n	      || var_finalized_p (decl)\n	      || DECL_REALLY_EXTERN (decl)\n	      /* Don\'t write it out if we haven\'t seen a definition.  */\n	      || DECL_IN_AGGR_P (decl))\n',
+      '	  /* Don\'t write it out if we haven\'t seen a definition.  */\n	  if (DECL_IN_AGGR_P (decl)\n	      || consteval_only_p (decl)\n	      || DECL_REALLY_EXTERN (decl)\n	      || var_finalized_p (decl))\n'),
      ('#include "gcc-rich-location.h"\n', '#include "gcc-rich-location.h"\n#include "resident.h"\n'),
      ('      if (tree vars = prune_vars_needing_no_initialization (&static_aggregates))\n', '      resident_filter_init (&static_aggregates);\n      if (tree vars = prune_vars_needing_no_initialization (&static_aggregates))\n'),
      ('  tree vars = prune_vars_needing_no_initialization (&tls_aggregates);\n', '  resident_filter_init (&tls_aggregates);\n  tree vars = prune_vars_needing_no_initialization (&tls_aggregates);\n'))
@@ -380,42 +398,115 @@ symtab_wake_1 (symtab_node *node)
   if (symtab->nodes)
     symtab->nodes->previous = node;
   symtab->nodes = node;
-  symtab->cgraph_count++;
+  if (is_a <cgraph_node *> (node))
+    symtab->cgraph_count++;
+  /* Its other names, and what is in the same COMDAT group.  */
+  ipa_ref *ref;
+  for (unsigned i = 0; node->iterate_reference (i, ref); i++)
+    if (ref->referred->previous == ref->referred)
+      symtab_wake_1 (ref->referred);
+  for (unsigned i = 0; node->iterate_referring (i, ref); i++)
+    if (ref->referring->previous == ref->referring)
+      symtab_wake_1 (ref->referring);
+  symtab_node *mate = node->same_comdat_group;
+  if (mate && mate->previous == mate)
+    symtab_wake_1 (mate);
 }
 
+/* NODE, the other names of its function, and what is in the same COMDAT group.
+   False if one of them has to stay in the list.  */
+
 static bool
-can_sleep_p (symtab_node *node)
+collect_sleepers (symtab_node *node, auto_vec<symtab_node *> &all)
 {
-  return unknown_function_p (node) && node->definition && !node->analyzed
-	 && (DECL_EXTERNAL (node->decl) ? DECL_DECLARED_INLINE_P (node->decl)
-	     : DECL_COMDAT (node->decl))
-	 && DECL_ASSEMBLER_NAME_SET_P (node->decl) && !node->needed_p ();
+  all.truncate (0);
+  all.safe_push (node);
+  for (unsigned i = 0; i < all.length (); i++)
+    {
+      symtab_node *n = all[i];
+      if (n->previous == n)
+	continue;
+      cgraph_node *f = dyn_cast <cgraph_node *> (n);
+      if (!f || f->aux || f->callers || f->callees || f->indirect_calls
+	  || f->clones || f->clone_of || f->ref_by_asm || f->thunk
+	  || f->function_version () || f->in_init_priority_hash
+	  || !f->definition || f->needed_p ()
+	  || !DECL_ASSEMBLER_NAME_SET_P (f->decl)
+	  || (f->alias ? !f->cpp_implicit_alias || !f->analyzed : f->analyzed)
+	  || !(DECL_EXTERNAL (f->decl) ? DECL_DECLARED_INLINE_P (f->decl)
+	       : DECL_COMDAT (f->decl)))
+	return false;
+      auto add = [&] (symtab_node *other)
+	{
+	  if (!all.contains (other))
+	    all.safe_push (other);
+	};
+      ipa_ref *ref;
+      for (unsigned j = 0; n->iterate_reference (j, ref); j++)
+	if (ref->use != IPA_REF_ALIAS)
+	  return false;
+	else
+	  add (ref->referred);
+      for (unsigned j = 0; n->iterate_referring (j, ref); j++)
+	if (ref->use != IPA_REF_ALIAS)
+	  return false;
+	else
+	  add (ref->referring);
+      if (n->same_comdat_group)
+	add (n->same_comdat_group);
+      if (all.length () > 32)
+	return false;
+    }
+  return true;
+}
+
+static void
+fall_asleep (symtab_node *node)
+{
+  if (node->previous)
+    node->previous->next = node->next;
+  else
+    symtab->nodes = safe_as_a <symtab_node *> (node->next);
+  if (node->next)
+    node->next->previous = node->previous;
+  node->next = NULL;
+  node->previous = node;
+  sleepers.safe_push (node);
+  if (is_a <cgraph_node *> (node))
+    symtab->cgraph_count--;
 }
 
 void
 symtab_sleep (void)
 {
-  symtab_node *next;
-  for (symtab_node *node = symtab->first_symbol (); node; node = next)
+  symtab_node *node, *next;
+  auto_vec<symtab_node *> all;
+  /* As analyze_functions does it.  */
+  FOR_EACH_SYMBOL (node)
+    if (node->cpp_implicit_alias && node->analyzed)
+      node->fixup_same_cpp_alias_visibility (node->get_alias_target ());
+  for (node = symtab->first_symbol (); node; node = next)
     {
       next = safe_as_a <symtab_node *> (node->next);
-      bool sleeps = can_sleep_p (node);
-      if (sleeps && node->same_comdat_group)
-	for (symtab_node *n = node->same_comdat_group; n != node && sleeps;
-	     n = n->same_comdat_group)
-	  sleeps = can_sleep_p (n);
-      if (!sleeps)
+      if (varpool_node *v = dyn_cast <varpool_node *> (node))
+	{
+	  if (!v->definition && !v->alias && !v->analyzed && !v->aux
+	      && !v->ref_by_asm && !v->force_output && !v->num_references ()
+	      && !v->referred_to_p () && !v->same_comdat_group
+	      && !v->in_init_priority_hash && !DECL_HARD_REGISTER (v->decl)
+	      && debug_info_level == DINFO_LEVEL_NONE)
+	    fall_asleep (v);
+	  continue;
+	}
+      if (!collect_sleepers (node, all))
 	continue;
-      if (node->previous)
-	node->previous->next = node->next;
-      else
-	symtab->nodes = next;
-      if (node->next)
-	node->next->previous = node->previous;
-      node->next = NULL;
-      node->previous = node;
-      sleepers.safe_push (node);
-      symtab->cgraph_count--;
+      for (symtab_node *n : all)
+	if (n->previous != n)
+	  {
+	    if (n == next)
+	      next = safe_as_a <symtab_node *> (n->next);
+	    fall_asleep (n);
+	  }
     }
 }
 

@@ -877,6 +877,7 @@ resident_next_body (void)
   tree fn = patched[next_body++];
   /* As before its first body.  */
   cgraph_node *node = cgraph_node::get_create (fn); /* it can sleep */
+  note_vague_linkage_fn (fn); /* a layer took it from the list */
   node->reset ();
   node->definition = false;
   for (tree p = DECL_ARGUMENTS (fn); p; p = DECL_CHAIN (p))

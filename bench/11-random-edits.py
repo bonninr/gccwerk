@@ -9,6 +9,7 @@ if package:
 else:
     env = dict(os.environ, PATH=W + '/stock/bin:' + os.environ['PATH'], LD_LIBRARY_PATH=W + '/stock/lib64', GCCPLUS_CC1=os.environ.get('GCCPLUS_CC1', W + '/b-dev/gcc/cc1plus'))
 count, seed = int(sys.argv[1]) if len(sys.argv) > 1 else 25, int(sys.argv[2]) if len(sys.argv) > 2 else 1
+crashes = 0
 rnd = random.Random(seed)
 H = '''#pragma once
 #include <algorithm>
@@ -136,6 +137,7 @@ for step in range(count + 1):
     # both compile at the same time, as the time does not matter here
     g = subprocess.Popen('for f in a b main; do g++ -std=c++20 -c $f.cc & done; wait; g++ -o want a.o b.o main.o', shell=True, env=env, stderr=subprocess.PIPE)
     r = subprocess.run([W + '/gccplus', '-v', '-o', 'got', '--', '-std=c++20', 'main.cc', 'a.cc', 'b.cc'], env=env, capture_output=True, text=True, timeout=60)
+    crashes += (r.stdout + r.stderr).count('internal compiler error') # the file compiled again without shared headers
     e = g.communicate()[1].decode()
     if g.returncode:
         sys.exit(f'the test program does not compile: {what}\n{e[:600]}')
@@ -150,4 +152,4 @@ for step in range(count + 1):
         if bad > 3:
             break
 subprocess.run([W + '/gccplus', '-stop'], env=env)
-print(f'seed {seed}: {step} edits, {parts} in function mode, {headers} in header mode, {bad} wrong')
+print(f'seed {seed}: {step} edits, {parts} in function mode, {headers} in header mode, {bad} wrong' + (f', {crashes} CRASHES' if crashes else ''))

@@ -12,4 +12,5 @@ for r in $(seq ${ROUNDS:-2}); do for c in "$@"; do
   GCCPLUS_CC1=$c $P stat -x, -e cycles:u,cycles:k,instructions:u,iTLB-load-misses,dTLB-load-misses,page-faults -o /tmp/stat -- $W/gccplus -once -v -objdir $W/o-cycles -o $W/o-cycles.so -- $F -fPIC -shared $S > /tmp/cycles.log 2>&1 || tail -5 /tmp/cycles.log
   awk -F, -v n="$(basename "$(dirname "$(dirname "$c")")")/$(basename $c)" '{v[$3]=$1} END {printf "%-24s user %6.1f  kernel %5.1f  sum %6.1f Gcycles; %6.1f Ginstr; iTLB %5.0f M, dTLB %5.0f M; faults %.2f M\n", n, v["cycles:u"]/1e9, v["cycles:k"]/1e9, (v["cycles:u"]+v["cycles:k"])/1e9, v["instructions:u"]/1e9, v["iTLB-load-misses"]/1e6, v["dTLB-load-misses"]/1e6, v["page-faults"]/1e6}' /tmp/stat
   grep -oE 'layers .*' /tmp/cycles.log | tail -1
+  grep -c 'internal compiler error' /tmp/cycles.log | sed 's/^0$//; s/^[1-9].*/CRASHES: &/' | grep .
 done; done
