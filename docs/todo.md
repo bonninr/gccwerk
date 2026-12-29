@@ -13,5 +13,4 @@ Performance comes first. These wait:
 - Line numbers of header functions below an edit are old until the headers load again
 - A comment in a header of RocksDB compiles 211 files
 - Kernel time is a quarter of the CPU time of a full build of RocksDB, for forks and page faults
-- With -g, the values of unused constants in class templates are missing from the debug information (`static const int` members, two in `block_based_table_builder.cc` of RocksDB)
 - Packages for RISC-V, POWER, IBM Z and LoongArch have a compiler without a profile, as it is built on another processor

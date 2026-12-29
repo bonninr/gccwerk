@@ -4,3 +4,4 @@ cpp.o/
 a.out
 .claude/
 out/
+__pycache__/

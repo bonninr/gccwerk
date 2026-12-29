@@ -322,10 +322,10 @@ resident_prepare_functions (void)
 /* This routine is called at the end of compilation.
 '''),
      ('	      if (node->cpp_implicit_alias)\n		node = node->get_alias_target ();\n\n	      node->call_for_symbol_thunks_and_aliases (clear_decl_external,\n							NULL, true);\n',
-      '	      if (node->cpp_implicit_alias)\n		node = node->get_alias_target ();\n\n	      if (!DECL_EXTERNAL (decl) && !DECL_EXTERNAL (node->decl) && node->definition)\n		continue; /* done in resident_prepare_functions */\n	      node->call_for_symbol_thunks_and_aliases (clear_decl_external,\n							NULL, true);\n'))
+      '	      if (node->cpp_implicit_alias)\n		node = node->get_alias_target ();\n\n	      if (resident_active && !DECL_EXTERNAL (decl) && !DECL_EXTERNAL (node->decl) && node->definition)\n		continue; /* done in resident_prepare_functions */\n	      node->call_for_symbol_thunks_and_aliases (clear_decl_external,\n							NULL, true);\n'))
 edit('gcc/cp/decl2.cc',
      ('	  if (consteval_only_p (decl)\n	      || var_finalized_p (decl)\n	      || DECL_REALLY_EXTERN (decl)\n	      /* Don\'t write it out if we haven\'t seen a definition.  */\n	      || DECL_IN_AGGR_P (decl))\n',
-      '	  /* Don\'t write it out if we haven\'t seen a definition.  */\n	  if (DECL_IN_AGGR_P (decl)\n	      || consteval_only_p (decl)\n	      || DECL_REALLY_EXTERN (decl)\n	      || var_finalized_p (decl))\n'),
+      '	  /* var_finalized_p makes an entry in the symbol table, which the debug\n	     information needs.  */\n	  if ((resident_active && debug_info_level == DINFO_LEVEL_NONE\n	       && (DECL_IN_AGGR_P (decl) || DECL_REALLY_EXTERN (decl)))\n	      || consteval_only_p (decl)\n	      || var_finalized_p (decl)\n	      || DECL_REALLY_EXTERN (decl)\n	      /* Don\'t write it out if we haven\'t seen a definition.  */\n	      || DECL_IN_AGGR_P (decl))\n'),
      ('#include "gcc-rich-location.h"\n', '#include "gcc-rich-location.h"\n#include "resident.h"\n'),
      ('      if (tree vars = prune_vars_needing_no_initialization (&static_aggregates))\n', '      resident_filter_init (&static_aggregates);\n      if (tree vars = prune_vars_needing_no_initialization (&static_aggregates))\n'),
      ('  tree vars = prune_vars_needing_no_initialization (&tls_aggregates);\n', '  resident_filter_init (&tls_aggregates);\n  tree vars = prune_vars_needing_no_initialization (&tls_aggregates);\n'))
