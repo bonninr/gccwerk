@@ -86,25 +86,28 @@ static void start_process() {
 }
 } // namespace memory
 
+// Link-time optimisation must not look into these: it takes a block for as large as the caller asked for, and the link of a
+// gap can be larger than that.
+#define OPAQUE __attribute__((noipa))
 extern "C" {
-void *malloc(size_t n) { return memory::allocate(n, false); }
-void free(void *p) { memory::release(p); }
-void *calloc(size_t a, size_t b) {
+OPAQUE void *malloc(size_t n) { return memory::allocate(n, false); }
+OPAQUE void free(void *p) { memory::release(p); }
+OPAQUE void *calloc(size_t a, size_t b) {
   size_t n;
   return __builtin_mul_overflow(a, b, &n) ? (errno = ENOMEM, nullptr) : memory::allocate(n, true);
 }
-void *realloc(void *p, size_t n) {
-  if (!p) return malloc(n);
-  if (!n) return free(p), nullptr;
+OPAQUE void *realloc(void *p, size_t n) {
+  if (!p) return memory::allocate(n, false);
+  if (!n) return memory::release(p), nullptr;
   size_t room = (memory::head(p)->size & ~size_t(15)) - 8;
   if (n <= room && (static_cast<char *>(p) >= memory::own || n > room / 2)) return p;
-  void *q = malloc(n);
-  if (q) memcpy(q, p, n < room ? n : room), free(p);
+  void *q = memory::allocate(n, false);
+  if (q) memcpy(q, p, n < room ? n : room), memory::release(p);
   return q;
 }
-void *memalign(size_t align, size_t n) {
-  if (align <= 16) return malloc(n);
-  char *p = static_cast<char *>(malloc(n + align));
+OPAQUE void *memalign(size_t align, size_t n) {
+  if (align <= 16) return memory::allocate(n, false);
+  char *p = static_cast<char *>(memory::allocate(n + align, false));
   if (!p) return nullptr;
   char *q = reinterpret_cast<char *>((reinterpret_cast<uintptr_t>(p) + align - 1) & ~uintptr_t(align - 1));
   if (q != p) memory::head(q)->size = memory::head(p)->size - (q - p) + 1;
@@ -112,7 +115,7 @@ void *memalign(size_t align, size_t n) {
 }
 void *aligned_alloc(size_t align, size_t n) { return memalign(align, n); }
 int posix_memalign(void **p, size_t align, size_t n) { return (*p = memalign(align, n)) ? 0 : ENOMEM; }
-size_t malloc_usable_size(void *p) { return p ? (memory::head(p)->size & ~size_t(15)) - 8 : 0; }
+OPAQUE size_t malloc_usable_size(void *p) { return p ? (memory::head(p)->size & ~size_t(15)) - 8 : 0; }
 }
 
 void

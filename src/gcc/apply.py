@@ -365,6 +365,8 @@ leave_unknown_functions (void)
       if (leave)
 	{
 	  symtab->cgraph_count--;
+	  node->next = NULL;
+	  node->previous = node; /* as if it slept */
 	  continue;
 	}
       if (node->previous != last)
@@ -392,7 +394,19 @@ void
 symtab_wake_1 (symtab_node *node)
 {
   if (stay_asleep)
-    return;
+    {
+      /* GCC removes functions that the analysis did not reach.  A later use
+	 makes a new node, without a definition.  This one becomes the same.  */
+      if (getenv ("GCCPLUS_LATE"))
+	fprintf (stderr, "gccplus: late: %s\\n", node->dump_name ());
+      node->remove_from_same_comdat_group ();
+      if (cgraph_node *f = dyn_cast <cgraph_node *> (node))
+	{
+	  f->remove_all_referring ();
+	  f->reset ();
+	  f->alias = f->cpp_implicit_alias = false;
+	}
+    }
   node->previous = NULL;
   node->next = symtab->nodes;
   if (symtab->nodes)
@@ -400,6 +414,23 @@ symtab_wake_1 (symtab_node *node)
   symtab->nodes = node;
   if (is_a <cgraph_node *> (node))
     symtab->cgraph_count++;
+  /* The table of assembler names lacks it if GCC made the table from the list
+     in the meantime.  */
+  if (symtab->assembler_name_hash && !node->previous_sharing_asm_name)
+    if (tree name = DECL_ASSEMBLER_NAME (node->decl))
+      {
+	symtab_node **slot = symtab->assembler_name_hash->find_slot_with_hash
+	  (name, asmname_hasher::hash (node), INSERT);
+	if (*slot != node)
+	  {
+	    node->next_sharing_asm_name = *slot;
+	    if (*slot)
+	      (*slot)->previous_sharing_asm_name = node;
+	    *slot = node;
+	  }
+      }
+  if (stay_asleep)
+    return;
   /* Its other names, and what is in the same COMDAT group.  */
   ipa_ref *ref;
   for (unsigned i = 0; node->iterate_reference (i, ref); i++)
