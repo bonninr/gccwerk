@@ -162,7 +162,7 @@ struct File {
   vector<Text *> needs;        // all headers, also indirect ones
   unsigned needs_of = 0;       // the state of the include graph that they are from, 0 if not known
   vector<string> notes;        // headers that it includes itself
-  vector<string> shared;       // those of the layers, as the layers spell them
+  std::set<string> shared;     // those of the layers that it needs, as the layers spell them
   bool plain = false;          // compiles without the shared headers
   bool built = false;
   uint64_t headers = 0;        // the part of the key for what it includes
@@ -335,6 +335,41 @@ static bool guarded(const string &text) {
   return p != s.npos && (!s.compare(p, 6, "ifndef") || !s.compare(p, 4, "if !"));
 }
 
+// The macro changes and includes of a file, in order, also those inside of #if. By text, as the file may never have compiled.
+struct Directive { char kind; string name; }; // 'm' a macro, 'q' and 'a' an include with quotes and with angles
+struct Scan { uint64_t key = 0; vector<Directive> all; std::unordered_set<string> words; };
+static const Scan &scan(const string &path) {
+  static std::unordered_map<string, Scan> known;
+  Scan &r = known[path];
+  const uint64_t key = key_of(path);
+  if (r.key == key) return r;
+  r = {key, {}, {}};
+  string text;
+  read_file(path, text);
+  const string s = without_comments(text);
+  auto word_at = [&](size_t &i) {
+    size_t b = i;
+    while (i < s.size() && (isalnum((unsigned char)s[i]) || s[i] == '_')) ++i;
+    return s.substr(b, i - b);
+  };
+  for (size_t i = 0; i < s.size();) {
+    if (string w = word_at(i); !w.empty()) r.words.insert(std::move(w)); else ++i;
+  }
+  for (size_t at = 0; at < s.size(); at = std::min(s.find('\n', at), s.size()) + 1) {
+    size_t i = s.find_first_not_of(" \t", at);
+    if (i == s.npos) break;
+    if (s[i] != '#') continue;
+    i = s.find_first_not_of(" \t", i + 1);
+    if (i == s.npos) break;
+    const string w = word_at(i);
+    i = std::min(s.find_first_not_of(" \t", i), s.size());
+    if (w == "define" || w == "undef") r.all.push_back({'m', word_at(i)});
+    else if (w.starts_with("include") && i < s.size() && (s[i] == '"' || s[i] == '<'))
+      if (size_t e = s.find(s[i] == '"' ? '"' : '>', i + 1); e != s.npos) r.all.push_back({s[i] == '"' ? 'q' : 'a', s.substr(i + 1, e - i - 1)});
+  }
+  return r;
+}
+
 // The headers that at least two files include, in groups of one layer each: first those of the system.
 static void choose_headers() {
   struct Use { unsigned count = 0; size_t order = 0; bool system = false; };
@@ -342,7 +377,6 @@ static void choose_headers() {
   size_t order = 0;
   std::unordered_map<string, string> resolved;
   for (auto &f : g.files) {
-    f.shared.clear();
     string text;
     read_file(f.path, text);
     f.size = text.size();
@@ -367,7 +401,6 @@ static void choose_headers() {
         spelled = it->second;
       }
       if (!seen.insert(spelled).second) continue;
-      f.shared.push_back(spelled);
       Use &u = uses[spelled];
       if (!u.count++) u.order = order++;
       u.system = found.empty();
@@ -383,6 +416,26 @@ static void choose_headers() {
   vector<string> system, own;
   for (auto &[h, u] : all) (u.system ? system : own).push_back(h);
   if (!system.empty()) g.groups.push_back(system);
+  // Which of them a file needs, also through headers that are not shared.
+  const std::set<string> shared(own.begin(), own.end());
+  for (auto &f : g.files) {
+    f.shared.clear();
+    std::unordered_set<string> seen;
+    vector<string> todo = {fs::absolute(f.path).lexically_normal().string()};
+    while (!todo.empty()) {
+      const string from = std::move(todo.back());
+      todo.pop_back();
+      for (auto &[kind, name] : scan(from).all) {
+        if (kind == 'm') continue;
+        string path = kind == 'q' ? (fs::path(from).parent_path() / name).lexically_normal().string() : "";
+        for (size_t d = 0; (path.empty() || access(path.c_str(), R_OK)) && d < g.dirs.size(); ++d)
+          if (path = fs::absolute(g.dirs[d] + "/" + name).lexically_normal().string(); access(path.c_str(), R_OK)) path.clear();
+        if (path.empty() || access(path.c_str(), R_OK) || !seen.insert(path).second) continue;
+        if (auto it = resolved.find(path); it != resolved.end() && shared.count(it->second)) f.shared.insert(it->second);
+        else todo.push_back(path);
+      }
+    }
+  }
   const size_t parts = std::min<size_t>(own.size(), 5);
   for (size_t k = 0; k < parts; ++k) g.groups.emplace_back(own.begin() + own.size() * k / parts, own.begin() + own.size() * (k + 1) / parts);
 }
@@ -587,40 +640,6 @@ static void load_layers() {
   g.pending.clear(), g.words.clear();
 }
 
-// The macro changes and includes of a file, in order, also those inside of #if. By text, as the file may never have compiled.
-struct Directive { char kind; string name; }; // 'm' a macro, 'q' and 'a' an include with quotes and with angles
-struct Scan { uint64_t key = 0; vector<Directive> all; std::unordered_set<string> words; };
-static const Scan &scan(const string &path) {
-  static std::unordered_map<string, Scan> known;
-  Scan &r = known[path];
-  const uint64_t key = key_of(path);
-  if (r.key == key) return r;
-  r = {key, {}, {}};
-  string text;
-  read_file(path, text);
-  const string s = without_comments(text);
-  auto word_at = [&](size_t &i) {
-    size_t b = i;
-    while (i < s.size() && (isalnum((unsigned char)s[i]) || s[i] == '_')) ++i;
-    return s.substr(b, i - b);
-  };
-  for (size_t i = 0; i < s.size();) {
-    if (string w = word_at(i); !w.empty()) r.words.insert(std::move(w)); else ++i;
-  }
-  for (size_t at = 0; at < s.size(); at = std::min(s.find('\n', at), s.size()) + 1) {
-    size_t i = s.find_first_not_of(" \t", at);
-    if (i == s.npos) break;
-    if (s[i] != '#') continue;
-    i = s.find_first_not_of(" \t", i + 1);
-    if (i == s.npos) break;
-    const string w = word_at(i);
-    i = std::min(s.find_first_not_of(" \t", i), s.size());
-    if (w == "define" || w == "undef") r.all.push_back({'m', word_at(i)});
-    else if (w.starts_with("include") && i < s.size() && (s[i] == '"' || s[i] == '<'))
-      if (size_t e = s.find(s[i] == '"' ? '"' : '>', i + 1); e != s.npos) r.all.push_back({s[i] == '"' ? 'q' : 'a', s.substr(i + 1, e - i - 1)});
-  }
-  return r;
-}
 static string find_header(const Directive &d, const string &from) {
   if (d.kind == 'q')
     if (string p = (fs::path(from).parent_path() / d.name).string(); !access(p.c_str(), R_OK)) return whole_path(p);
@@ -1013,18 +1032,16 @@ static void finish_job(Jobs &jobs, const string &m) {
   job_done(i);
 }
 static Jobs *early = nullptr;
-// While the layers after this one load: files that need none of their headers. Before the first own headers are there, the
-// largest files start as well, as nothing else can use the processor. They read their headers themselves.
+// While the layers after this one load: files that need none of their headers.
 static void start_early(int layer) {
   if (!early || g.pending.empty()) return;
   for (; !g.finished.empty(); g.finished.pop_front()) finish_job(*early, g.finished.front());
   if (layer < 1) return;
-  for (int all = 0; all <= (layer == 1); ++all)
-    for (size_t p = 0; p < early->todo.size() && early->running.size() + 1 < g.jobs; ++p) {
-      if (early->begun[p]) continue;
-      auto &own = g.files[early->todo[p]].shared;
-      if (all || std::none_of(own.begin(), own.end(), [](auto &h) { return g.pending.count(h); })) start_job(*early, p, layer), g.words.clear();
-    }
+  for (size_t p = 0; p < early->todo.size() && early->running.size() + 1 < g.jobs; ++p) {
+    if (early->begun[p]) continue;
+    auto &own = g.files[early->todo[p]].shared;
+    if (std::none_of(own.begin(), own.end(), [](auto &h) { return g.pending.count(h); })) start_job(*early, p, layer), g.words.clear();
+  }
 }
 
 static bool compile(vector<size_t> todo, bool whole = false, bool background = false, Jobs *begun = nullptr) {
@@ -1095,8 +1112,9 @@ static void apply_bodies(std::map<string, decltype(g)::Body> now_there) {
       g.files[i].again = changed.count(names.substr(at, e - at));
   }
 }
-static void new_bodies(const std::unordered_map<string, uint64_t> &loaded) {
+static void new_bodies(const std::unordered_map<string, uint64_t> &loaded, bool anew = false) {
   static string made_for; // what bodies.o has
+  if (anew) made_for.clear();
   vector<std::pair<string, Text *>> changed;
   string now_for, list;
   bool good = !g.optimised && !g.exact && g.layers.size() > 1;
@@ -1204,12 +1222,18 @@ static void undefined_in(const string &path, const std::set<string> &wanted, std
       }
 }
 // After an edit a file can lack a function that others took from it. One of those files compiles again and claims it.
-static vector<size_t> users_of_missing(const string &log) {
+static vector<size_t> users_of_missing(const string &log, bool &bodies) {
   std::set<string> missing;
   for (size_t at = 0; (at = log.find("undefined symbol: ", at)) != log.npos;) {
     at += 18;
     size_t e = log.find('\n', at);
     missing.insert(log.substr(at, e - at));
+  }
+  if (g.bodies) {
+    std::set<string> found;
+    undefined_in(g.objdir + "/bodies.o", missing, found);
+    bodies = !found.empty();
+    for (auto &n : found) missing.erase(n);
   }
   vector<size_t> r;
   for (size_t i = 0; i < g.files.size() && !missing.empty(); ++i) {
@@ -1270,10 +1294,12 @@ static bool build() {
   string log;
   bool ok = link_program(log);
   for (int round = 0; !ok && round < 8; ++round) {
-    vector<size_t> more = users_of_missing(log);
-    if (more.empty()) break;
+    bool bodies = false;
+    vector<size_t> more = users_of_missing(log, bodies);
+    if (more.empty() && !bodies) break;
+    if (bodies) new_bodies(loaded, true);
     if (g.verbose) g.say += format("%zu files compile again for functions that are missing\n", more.size());
-    if (!compile(more, true)) return false;
+    if (!more.empty() && !compile(more, true)) return false;
     log.clear(), ok = link_program(log);
   }
   if (!ok) log.clear(), link_program(log, true);

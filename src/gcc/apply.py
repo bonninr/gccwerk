@@ -206,6 +206,10 @@ edit('gcc/cp/decl2.cc',
    functions.  Members of classes that are no templates keep their linkage open, as it can depend on where the key method
    is.  */
 
+/* The deferred functions that have nothing left to do for c_parse_final_cleanups, by place.  */
+static auto_vec<bool> settled;
+#define SETTLED(I) ((I) < settled.length () && settled[I])
+
 void
 resident_prepare_functions (void)
 {
@@ -256,6 +260,15 @@ resident_prepare_functions (void)
 	      next->call_for_symbol_thunks_and_aliases (clear_decl_external, NULL, true);
 	}
     }
+  for (unsigned i = settled.length (); i < ready; i++)
+    {
+      tree decl = (*deferred_fns)[i];
+      cgraph_node *n = cgraph_node::get (decl);
+      if (n && n->cpp_implicit_alias)
+	n = n->get_alias_target ();
+      settled.safe_push (n && n->definition && !DECL_EXTERNAL (n->decl) && !DECL_EXTERNAL (decl)
+			 && DECL_SAVED_TREE (decl) && DECL_INITIAL (decl) && DECL_INTERFACE_KNOWN (decl));
+    }
   at_eof = 2;
   process_and_check_pending_immediate_escalating_fns ();
   at_eof = 0;
@@ -266,12 +279,66 @@ resident_prepare_functions (void)
      ('	      if (node->cpp_implicit_alias)\n		node = node->get_alias_target ();\n\n	      node->call_for_symbol_thunks_and_aliases (clear_decl_external,\n							NULL, true);\n',
       '	      if (node->cpp_implicit_alias)\n		node = node->get_alias_target ();\n\n	      if (!DECL_EXTERNAL (decl) && !DECL_EXTERNAL (node->decl) && node->definition)\n		continue; /* done in resident_prepare_functions */\n	      node->call_for_symbol_thunks_and_aliases (clear_decl_external,\n							NULL, true);\n'))
 edit('gcc/cp/decl2.cc',
+     ('      FOR_EACH_VEC_SAFE_ELT (deferred_fns, i, decl)\n	{\n', '      FOR_EACH_VEC_SAFE_ELT (deferred_fns, i, decl)\n	{\n	  if (SETTLED (i))\n	    continue;\n'),
+     ('  FOR_EACH_VEC_SAFE_ELT (deferred_fns, i, decl)\n    {\n', '  FOR_EACH_VEC_SAFE_ELT (deferred_fns, i, decl)\n    {\n      if (SETTLED (i))\n	continue;\n'),
      ('#include "gcc-rich-location.h"\n', '#include "gcc-rich-location.h"\n#include "resident.h"\n'),
      ('      if (tree vars = prune_vars_needing_no_initialization (&static_aggregates))\n', '      resident_filter_init (&static_aggregates);\n      if (tree vars = prune_vars_needing_no_initialization (&static_aggregates))\n'),
      ('  tree vars = prune_vars_needing_no_initialization (&tls_aggregates);\n', '  resident_filter_init (&tls_aggregates);\n  tree vars = prune_vars_needing_no_initialization (&tls_aggregates);\n'))
 edit('gcc/cgraphunit.cc',
      ('bool (*symtab_elsewhere_hook) (symtab_node *);\n', 'bool (*symtab_elsewhere_hook) (symtab_node *);\n/* Called before the first analysis.  */\nvoid (*symtab_prepare_hook) (void);\n'),
-     ('  /* Analysis adds static variables that in turn adds references to new functions.\n', '  if (first_time && symtab_prepare_hook)\n    symtab_prepare_hook ();\n\n  /* Analysis adds static variables that in turn adds references to new functions.\n'))
+     ('  /* Analysis adds static variables that in turn adds references to new functions.\n', '  if (first_time && symtab_prepare_hook)\n    symtab_prepare_hook ();\n\n  /* Analysis adds static variables that in turn adds references to new functions.\n'),
+     ('static void\nanalyze_functions (bool first_time)\n{', '''/* Whether nothing knows NODE, a function of a header that this file does not use.  */
+
+static bool
+unknown_function_p (symtab_node *node)
+{
+  cgraph_node *f = dyn_cast <cgraph_node *> (node);
+  return f && !f->aux && !f->callers && !f->callees && !f->indirect_calls
+	 && !f->clones && !f->clone_of && !f->ref_by_asm
+	 && !f->num_references () && !f->referred_to_p ()
+	 && !f->function_version () && !f->in_init_priority_hash
+	 && !f->thunk && !f->alias;
+}
+
+/* Take the functions that nothing knows out of the list of symbols.  They
+   are not written to, as each of these pages would be a copy of one that the
+   compilers of all files share.  They stay in memory, and the declarations
+   still know them.  */
+
+static void
+leave_unknown_functions (void)
+{
+  symtab_node *last = NULL, *next;
+  for (symtab_node *node = symtab->first_symbol (); node; node = next)
+    {
+      next = safe_as_a <symtab_node *> (node->next);
+      bool leave = unknown_function_p (node);
+      if (leave && node->same_comdat_group)
+	for (symtab_node *n = node->same_comdat_group; n != node && leave;
+	     n = n->same_comdat_group)
+	  leave = unknown_function_p (n);
+      if (leave)
+	{
+	  symtab->cgraph_count--;
+	  continue;
+	}
+      if (node->previous != last)
+	node->previous = last;
+      if (!last)
+	symtab->nodes = node;
+      else if (last->next != node)
+	last->next = node;
+      last = node;
+    }
+  if (!last)
+    symtab->nodes = NULL;
+  else if (last->next)
+    last->next = NULL;
+}
+
+static void\nanalyze_functions (bool first_time)\n{'''),
+     ('  if (symtab->dump_file)\n    fprintf (symtab->dump_file, "\\nRemoving unused symbols:");\n',
+      '  if (first_time && symtab_prepare_hook && !optimize && !symtab->dump_file)\n    leave_unknown_functions ();\n\n  if (symtab->dump_file)\n    fprintf (symtab->dump_file, "\\nRemoving unused symbols:");\n'))
 edit('gcc/cp/parser.cc',
      ('/* Parse an init-declarator.\n', '''/* In header mode: the main file has functions of headers from their names on, each with its new body.  */
 
