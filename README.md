@@ -1,62 +1,130 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/img/logo-dark.svg">
+    <img src="docs/img/logo-light.svg" alt="gccwerk" width="520">
+  </picture>
+</p>
+
 # gccwerk: fast edits and builds for GCC
 
-gccwerk keeps GCC in memory with the headers of a program already parsed. It compiles only the functions that an edit changes, and links with [mold](https://github.com/rui314/mold). It applies the ideas of [Clangwerk](https://github.com/bonninr/clangwerk) to GCC 16.2.
+[![GCC 16.2](https://img.shields.io/badge/GCC-16.2-262D3A?logo=gnu&logoColor=white)](https://gcc.gnu.org/)
+[![C++](https://img.shields.io/badge/C%2B%2B-98%20to%2026-00599C?logo=cplusplus&logoColor=white)](https://gcc.gnu.org/projects/cxx-status.html)
+[![platform](https://img.shields.io/badge/Linux-x86--64%20%7C%20arm64%20%7C%20more-555?logo=linux&logoColor=white)](docs/platforms.md)
 
-With `-O0`, an edited function in the largest source files of RocksDB gives a new program in **0.45 to 0.66 s**, **18 to 29 times faster** than GCC. A full build of its 337 files is **5 times faster**.
+gccwerk is a fork of GCC for the edit and test cycle. It applies the ideas of [Clangwerk](https://github.com/bonninr/clangwerk) to GCC and builds RocksDB, a project of 337 files, **5 times faster** than standard GCC in debug mode. After you edit a function in one of its largest files, the new program is ready in **0.4 to 0.6 s**, **20 to 30 times faster** than with GCC.
 
-It consists of a patch to the C++ front end of GCC and a server. You call the server like a compiler, with your flags and all your source files. The program is called `gccplus`.
+It consists of a patch to the C++ front end of GCC 16.2, a server that keeps parsed headers in memory between builds, and the [mold](https://github.com/rui314/mold) linker. You call it like a compiler, with your flags and all your source files. The program is called `gccplus`.
+
+gccwerk keeps the GCC front end, code generator and standard library. The programs do what the ones from GCC do, and forced inlining stays as it is. Random edits check this against plain GCC.
 
 ## Performance
 
-The times run from the command to the linked program, with `-O0` on 8 threads of an i7-9700.
+The times run from the command to the linked program, with `-O0` on 8 threads.
 
 | | GCC 16.2 | FTLC 0.5.3 | gccwerk |
 |---|---:|---:|---:|
-| RocksDB, function edit in `db_impl.cc` | 13.5 s | – | **0.46 s** |
-| RocksDB, function edit in `version_set.cc` | 11.8 s | – | **0.65 s** |
-| RocksDB, full build | 336 s | – | **62.4 s** |
-| Jolt Physics, source file | 2.83 s | 4.24 s | **0.15 s** |
+| RocksDB, function edit in `db_impl.cc` | 13.5 s | – | **0.43 s** |
+| RocksDB, function edit in `version_set.cc` | 11.8 s | – | **0.60 s** |
+| RocksDB, full build | 336 s | – | **62.3 s** |
+| Jolt Physics, function edit | 2.83 s | 4.24 s | **0.15 s** |
 | Jolt Physics, header that few files use | 4.57 s | 4.23 s | **0.14 s** |
-| Jolt Physics, header that all files use | 82.8 s | **4.14 s** | 21.9 s |
-| Jolt Physics, full build | 81.0 s | **4.24 s** | 40.3 s |
-| Bullet, source file | 0.99 s | 0.60 s | **0.10 s** |
+| Jolt Physics, header that all files use | 82.8 s | **4.14 s** | 12.5 s |
+| Jolt Physics, full build | 81.0 s | **4.24 s** | 20.3 s |
+| Bullet, function edit | 0.99 s | 0.60 s | **0.10 s** |
 | Bullet, header that few files use | 1.22 s | 0.62 s | **0.09 s** |
 | Bullet, header that all files use | 12.9 s | 0.61 s | **0.10 s** |
 | Bullet, full build | 14.9 s | **0.53 s** | 5.89 s |
 
-A dash means that the program did not build. The Jolt Physics and Bullet edits are the middle of three runs (`bench/17-projects.py`), the RocksDB edits the mean of two. GCC built each program once. The programs of the three compilers give the same output.
+A dash means that the program did not build. Each edit changes the body of one function. The edited function of Jolt Physics that all files can use has forced inlining, so the 90 files with a copy of it compile again. [RESULTS.md](RESULTS.md) has the conditions and the times on a second machine.
+
+## Quick start
+
+These commands are for Ubuntu 24.04. The build takes about 80 minutes of processor time, and the [platform guide](docs/platforms.md) covers other systems.
+
+```sh
+sudo apt install g++ make m4 curl xz-utils bzip2 python3
+git clone https://github.com/bonninr/gccwerk && cd gccwerk
+./build.sh --prefix ~/.local
+```
+
+Go to your project and give `gccplus` your compiler flags and all the source files. Repeat the same command after each edit.
+
+```sh
+gccplus -o app -- -std=c++20 -Iinclude src/*.cpp -lpthread && ./app
+```
+
+The first call leaves a server running, which makes the next builds fast. `gccplus -stop` in the same folder ends it.
+
+The `packages` workflow builds the same thing as an archive for eight systems. An archive contains the compiler, the C++ library and the linker, and runs from any folder. It needs the assembler and the C library of the system, on Ubuntu the packages `binutils` and `libc6-dev`.
+
+## Options
+
+Options for `gccplus` come before the `--`. Everything after it goes to GCC and the linker.
+
+| Option | |
+|---|---|
+| `-o` | Output file |
+| `-objdir` | Object directory, `gccplus.o` by default |
+| `-j` | Number of jobs |
+| `-exact` | Compile whole files instead of single functions |
+| `-fresh` | Ignore earlier builds |
+| `-once` | Exit after one build |
+| `-stop` | End the server |
+| `-v` | Print timings |
+| `-version` | Print the version |
+
+## Compatibility
+
+gccwerk compiles any C++ version that GCC 16.2 does, because GCC still reads every line. The patch changes when GCC does its work and leaves the language rules alone.
+
+| | GCC 16.2 | gccwerk | Clangwerk |
+|---|---|---|---|
+| C++ versions | C++98 to C++26 | C++98 to C++26 | C++98 to C++26 |
+| C files | Yes | No | Yes |
+| Standard library | libstdc++ 16 | libstdc++ 16 | System |
+| Prebuilt libraries | Yes | Yes | Yes |
+| Debug builds | Yes | Yes | Yes |
+| Optimised builds | Yes | Experimental | Yes |
+
+| Linux on | Package | State |
+|---|---|---|
+| x86-64 | glibc 2.28 or newer | Tested |
+| x86-64 | musl (Alpine) | Not tested yet |
+| arm64 | glibc 2.28 or newer | Not tested yet |
+| arm64 | musl (Alpine) | Not tested yet |
+| RISC-V, 64-bit | glibc 2.39 or newer | Not tested yet |
+| POWER8 and newer, little endian | glibc 2.39 or newer | Not tested yet |
+| IBM Z (z13 and newer) | glibc 2.39 or newer | Not tested yet |
+| LoongArch, 64-bit | glibc 2.39 or newer | Not tested yet |
+
+On Windows, gccwerk runs in WSL2, and on macOS in a virtual machine or a container.
 
 ## How it works
 
-- **Shared headers**: headers load in layers. After a change, only the layers from that header on load again.
-- **One copy of each function**: a function from a header is compiled for one file, and the others use it.
-- **Function edits**: only the changed function compiles. The old object jumps to the new code.
-- **Header edits**: a changed body of a function in a header compiles once for the program, and all other objects stay.
-- **Whole files in the background**: after the answer, the edited file compiles again as a whole, for line numbers. `-exact` waits for whole files instead.
+GCC parses the same headers and compiles the same inline functions again for every file. gccwerk does that work once for the whole program. After an edit, it compiles what the edit affects and reuses the rest. [How gccwerk works](docs/how-it-works.md) has the details.
 
-## Build and use
-
-The scripts work on Ubuntu 24.04 with x86-64 and AVX2, and install in `/root/gccplus`.
-
-```sh
-bash bench/01-setup.sh              # packages and sources
-bash bench/02-build-gcc.sh stock    # GCC 16.2
-bash bench/06-apply.sh              # the patch
-bash bench/04-build-dev.sh          # the patched compiler
-g++-14 -std=c++20 -O2 -o /root/gccplus/gccplus src/gccplus.cc
-
-export PATH=/root/gccplus/stock/bin:$PATH GCCPLUS_CC1=/root/gccplus/b-dev/gcc/cc1plus
-gccplus -v -o app -- -std=c++20 -O0 -Iinclude a.cc b.cc -lpthread
-```
+- Compiler processes fork from a running GCC that has already parsed the headers. This replaces precompiled headers.
+- One file compiles each inline or template function for all the others.
+- After an edit inside a function, only that function compiles. The old code jumps to the new code.
+- A changed function body in a header compiles once for the program. Files with an inlined copy of it compile again, and all others stay.
+- A background recompile then replaces the patched object files.
+- `gccplus` compares files by content without comments, so a new time stamp alone triggers no work.
 
 ## Tests
 
-`bench/05-smoke.sh` covers edits, errors and headers, `bench/10-macros.sh` macros and specialisations. `bench/11-random-edits.py` makes random edits and compares each program with that of plain GCC.
+`tests/smoke.sh` checks an installed version, and `tests/distributions.sh` runs it in containers of up to 12 Linux distributions. `bench/11-random-edits.py` makes random edits to a program with virtual functions, templates, lambdas, statics, exceptions and forced inlining. After each edit, the program must print what the one from plain GCC prints. `bench/10-macros.sh` covers macros and specialisations.
 
-## Status
+## Limits
 
-An experiment for C++ debug builds. [docs/todo.md](docs/todo.md) lists what is open.
+gccwerk is for the edit and test cycle of C++ programs with `-O0`. Use GCC for release builds.
 
-## License
+- It builds programs from C++ files. C files and static libraries need a call of `gcc` or `ar`.
+- All files share one set of flags.
+- A new function, or a change outside of functions, compiles the whole file.
+- An error in a shared header goes to `layers.log`. The files that include the header then show it.
 
-GPL-3.0 or later, as GCC. See [LICENSE](LICENSE).
+[docs/todo.md](docs/todo.md) lists what comes next.
+
+## Licence
+
+gccwerk contains parts of GCC and uses its licence, [GPL 3.0](LICENSE) or later. The GCC runtime library exception covers the programs that it builds.

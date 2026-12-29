@@ -182,13 +182,17 @@ struct Layer {
   vector<string> headers; // as in #include
 };
 
+#ifndef GCCPLUS_VERSION
+#define GCCPLUS_VERSION "development"
+#endif
 static constexpr int max_layers = 10, first_fd = 64;
 static struct {
   string objdir = "gccplus.o", out = "a.out";
   unsigned jobs = std::max(1u, std::thread::hardware_concurrency());
   bool verbose = false, once = false, fresh = false, stop = false;
   vector<string> flags, libs, sources, dirs;
-  string gcc = "g++";
+  string gcc = "g++", mold = "mold";
+  string libraries;              // of the GCC in the package. Programs look there for libstdc++
   vector<File> files;
   vector<Layer> layers;
   vector<vector<string>> groups; // headers of the layers
@@ -469,8 +473,19 @@ static bool start_root() {
   if (cc1.empty()) { g.say += "gccplus: cannot run " + g.gcc + "\n"; return false; }
   cc1.push_back("-quiet");
   if (const char *c = getenv("GCCPLUS_CC1")) cc1[0] = c;
+  // The compiler starts the assembler itself, with the options of g++ for these flags.
+  vector<string> as = {g.gcc};
+  as.insert(as.end(), g.flags.begin(), g.flags.end());
+  for (const char *a : {"-c", "-o", "/dev/null", "-###"}) as.push_back(a);
+  as.push_back(main_file), as = command_with(as, "as");
+  string assembler;
+  for (size_t k = 0; k < as.size(); ++k) {
+    if (as[k] == "-o") { ++k; continue; }
+    if (k + 1 < as.size()) assembler += as[k] + "\n"; // the last one is the input
+  }
   g.root = fork();
   if (g.root == 0) {
+    if (!assembler.empty()) setenv("GCCPLUS_AS", assembler.c_str(), 1);
     for (int k = 0; k < max_layers; ++k) dup2(g.fds[k][1], first_fd + k);
     fcntl(g.claims_fd, F_SETFD, 0);
     setenv("GCCPLUS_FD", std::to_string(first_fd).c_str(), 1);
@@ -791,13 +806,31 @@ static void names_in(const string &path, string &names) {
   }
 }
 
+// The jump from old code to new code: its bytes, where the relocation goes, and that relocation.
+struct Jump { string_view code; size_t at; uint32_t type; int64_t add; };
+static const Jump *jump_for(int machine) {
+  using namespace std::literals;
+  static const std::map<int, Jump> all = {
+    {62, {"\xe9\0\0\0\0"sv, 1, 4, -4}},                   // x86-64: jmp, R_X86_64_PLT32
+    {183, {"\0\0\0\x14"sv, 0, 282, 0}},                    // AArch64: b, R_AARCH64_JUMP26
+    {243, {"\x17\x03\0\0\x67\0\x03\0"sv, 0, 19, 0}},      // RISC-V: auipc t1; jr t1, R_RISCV_CALL_PLT
+    {21, {"\0\0\0\x48"sv, 0, 10, 0}},                      // POWER, little endian: b, R_PPC64_REL24
+    {22, {"\xc0\xf4\0\0\0\0"sv, 2, 20, 2}},                // z/Architecture: jg, R_390_PLT32DBL
+    {258, {"\0\0\0\x50"sv, 0, 66, 0}},                     // LoongArch: b, R_LARCH_B26
+  };
+  auto it = all.find(machine);
+  return it == all.end() ? nullptr : &it->second;
+}
+
 // N.old.o: the object from before the edits. Its local names get public ones too, for the new code, and each function
 // that has new code starts with a jump to that.
 static bool make_old(size_t i, const std::set<string> &changed) {
   string o;
   if (!read_file(object(i), o) || o.size() < sizeof(Elf64_Ehdr)) return false;
   auto sections = [&] { return reinterpret_cast<Elf64_Shdr *>(o.data() + reinterpret_cast<Elf64_Ehdr *>(o.data())->e_shoff); };
-  const int count = reinterpret_cast<Elf64_Ehdr *>(o.data())->e_shnum;
+  const int count = reinterpret_cast<Elf64_Ehdr *>(o.data())->e_shnum, machine = reinterpret_cast<Elf64_Ehdr *>(o.data())->e_machine;
+  const Jump *jump = jump_for(machine);
+  if (!jump) return false;
   int table = 0;
   for (int k = 1; k < count; ++k) {
     if (sections()[k].sh_type == SHT_SYMTAB_SHNDX) return false;
@@ -821,17 +854,19 @@ static bool make_old(size_t i, const std::set<string> &changed) {
     const string name = text.c_str() + s.st_name;
     if (k < st.sh_info && locals[name] == 1) {
       Elf64_Sym a = s;
-      a.st_info = ELF64_ST_INFO(STB_GLOBAL, type), a.st_other = STV_HIDDEN;
+      a.st_info = ELF64_ST_INFO(STB_GLOBAL, type), a.st_other = (s.st_other & ~3) | STV_HIDDEN;
       add(name + ".gp" + std::to_string(i), a);
     }
     if (type != STT_FUNC || !changed.count(name)) continue;
-    if (s.st_size < 5) return false;
+    // On POWER a function has a second entry, after the code that finds its data. Both entries have to reach the jump.
+    const size_t entry = machine == 21 ? ((1u << (s.st_other >> 5)) >> 2) << 2 : 0, start = s.st_value + entry;
+    if (s.st_size < entry + jump->code.size()) return false;
     ++done;
     Elf64_Sym u{};
     u.st_info = ELF64_ST_INFO(STB_GLOBAL, STT_NOTYPE), u.st_other = STV_HIDDEN;
     add(name + ".gp" + std::to_string(i) + "n", u);
-    o[sections()[s.st_shndx].sh_offset + s.st_value] = char(0xe9);
-    more[s.st_shndx].push_back({s.st_value + 1, ELF64_R_INFO(y.size() - 1, R_X86_64_PLT32), -4});
+    o.replace(sections()[s.st_shndx].sh_offset + start, jump->code.size(), jump->code);
+    more[s.st_shndx].push_back({start + jump->at, ELF64_R_INFO(y.size() - 1, jump->type), jump->add});
   }
   if (done != changed.size()) return false;
   auto put = [&](int k, const void *data, size_t size) {
@@ -846,8 +881,8 @@ static bool make_old(size_t i, const std::set<string> &changed) {
     vector<Elf64_Rela> all(sections()[k].sh_size / sizeof(Elf64_Rela));
     memcpy(all.data(), o.data() + sections()[k].sh_offset, sections()[k].sh_size);
     std::set<uint64_t> starts;
-    for (auto &r : added) starts.insert(r.r_offset - 1);
-    std::erase_if(all, [&](auto &r) { auto it = starts.upper_bound(r.r_offset); return it != starts.begin() && r.r_offset < *--it + 5; });
+    for (auto &r : added) starts.insert(r.r_offset - jump->at);
+    std::erase_if(all, [&](auto &r) { auto it = starts.upper_bound(r.r_offset); return it != starts.begin() && r.r_offset < *--it + jump->code.size(); });
     all.insert(all.end(), added.begin(), added.end());
     std::sort(all.begin(), all.end(), [](auto &p, auto &q) { return p.r_offset < q.r_offset; });
     put(k, all.data(), all.size() * sizeof all[0]);
@@ -1070,7 +1105,8 @@ static bool link_program(string &log, bool plain_names = false) {
     cmd.insert(cmd.end(), g.libs.begin(), g.libs.end());
     vector<string> found = command_with(cmd, "collect2");
     if (found.empty()) { log = "gccplus: g++ names no linker\n"; return false; }
-    found[0] = "mold";
+    found[0] = g.mold;
+    if (!g.libraries.empty()) found.insert(found.begin() + 1, {"-rpath", g.libraries});
     for (size_t i = 0; i < found.size(); ++i) {
       if (found[i] == "-plugin") { ++i; continue; }
       if (found[i].starts_with("-plugin-opt") || found[i] == "-fuse-ld=mold") continue;
@@ -1220,6 +1256,7 @@ static void parse(const vector<string> &args) {
     else if (a == "-fresh") g.fresh = true;
     else if (a == "-stop") g.stop = true;
     else if (a == "-exact") g.exact = true;
+    else if (a == "-version") puts("gccplus " GCCPLUS_VERSION ", made from GCC 16.2.0"), exit(0);
     else fprintf(stderr, "gccplus: unknown option %s\n", a.c_str()), exit(2);
   }
   for (++i; i < args.size(); ++i) {
@@ -1260,9 +1297,22 @@ static void prepare() {
   for (auto &f : g.fds) if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, f)) perror("gccplus"), exit(1);
 }
 
+// In a package, bin/gccplus has its GCC and its linker in lib/gccwerk.
+static void find_package() {
+  std::error_code e;
+  const fs::path own = fs::read_symlink("/proc/self/exe", e).parent_path().parent_path() / "lib/gccwerk";
+  if (e) return;
+  if (!access((own / "bin/mold").c_str(), X_OK)) g.mold = own / "bin/mold";
+  if (access((own / "bin/g++").c_str(), X_OK)) return;
+  g.gcc = own / "bin/g++";
+  for (const char *d : {"lib64", "lib"})
+    if (g.libraries.empty() && !access((own / d / "libstdc++.so.6").c_str(), R_OK)) g.libraries = own / d;
+}
+
 int main(int argc, char **argv) {
   signal(SIGPIPE, SIG_IGN);
-  if (const char *c = getenv("GCCPLUS_CXX")) g.gcc = c;
+  find_package();
+  if (const char *c = getenv("GCCPLUS_CXX")) g.gcc = c, g.libraries.clear();
   vector<string> args(argv + 1, argv + argc);
   parse(args);
   if (!g.stop && g.sources.empty()) return fprintf(stderr, "usage: gccplus [-j N] [-o app] [-objdir DIR] [-v] [-once] [-fresh] [-exact] -- <g++ flags> a.cc b.cc ... [libraries]\n"), 2;

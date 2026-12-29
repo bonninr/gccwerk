@@ -2,7 +2,12 @@
 Usage: 11-random-edits.py [edits] [seed]"""
 import os, random, re, subprocess, sys, tempfile, time
 W = os.environ.get('W', '/root/gccplus')
-env = dict(os.environ, PATH=W + '/stock/bin:' + os.environ['PATH'], LD_LIBRARY_PATH=W + '/stock/lib64', GCCPLUS_CC1=os.environ.get('GCCPLUS_CC1', W + '/b-dev/gcc/cc1plus'))
+package = os.environ.get('PACKAGE') # the folder of an installed package
+if package:
+    W = package + '/bin'
+    env = dict(os.environ, PATH=package + '/lib/gccwerk/bin:' + os.environ['PATH'], LD_LIBRARY_PATH=package + '/lib/gccwerk/lib64')
+else:
+    env = dict(os.environ, PATH=W + '/stock/bin:' + os.environ['PATH'], LD_LIBRARY_PATH=W + '/stock/lib64', GCCPLUS_CC1=os.environ.get('GCCPLUS_CC1', W + '/b-dev/gcc/cc1plus'))
 count, seed = int(sys.argv[1]) if len(sys.argv) > 1 else 25, int(sys.argv[2]) if len(sys.argv) > 2 else 1
 rnd = random.Random(seed)
 H = '''#pragma once

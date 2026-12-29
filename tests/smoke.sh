@@ -1,0 +1,45 @@
+#!/bin/bash
+# Tests an installed gccplus: a build, edits, an error, a library and a macro. Usage: smoke.sh [GCCPLUS]
+G=$(realpath "${1:-$(command -v gccplus)}"); D=$(mktemp -d); cd "$D" || exit 1; bad=0
+trap '"$G" -stop -- a.cc b.cc > /dev/null 2>&1; rm -rf "$D"' EXIT
+b() { # expected exit code and output, name, what the messages contain
+  timeout "${LIMIT:-60}" "$G" -v -o app -- -std=c++20 -pthread a.cc b.cc > log 2>&1; c=$?; r=$(./app 2>&1)
+  if [ "$c $r" = "$1" ] && grep -q -- "${3:-.}" log; then echo "ok: $2"; else bad=1; echo "WRONG: $2: got $c $r, expected $1"; head -c 3000 log; head -c 2000 gccplus.o/*.log; fi
+}
+cat > h.h <<'H'
+#pragma once
+#include <string>
+#include <vector>
+inline std::string twice(const std::string &s) { return s + s; }
+struct A { virtual ~A() {} virtual int f() { return 1; } };
+template <class T> T sum(const std::vector<T> &v) { T r{}; for (auto &x : v) r += x; return r; }
+int use(std::vector<std::string> &);
+H
+cat > a.cc <<'H'
+#include <iostream>
+#include <thread>
+#include "h.h"
+int main() { std::vector<std::string> v{"a", twice("b")}; A a; int t = 0; std::thread([&] { t = sum(std::vector<int>{1, 2}); }).join();
+  std::cout << use(v) << a.f() << t << twice("x") << "\n"; }
+H
+cat > b.cc <<'H'
+#include <iostream>
+#include <stdexcept>
+#include "h.h"
+static int n = 5;
+static int checked(int x) { if (x > 90) throw std::runtime_error("large"); return x; }
+int use(std::vector<std::string> &v) {
+  A *a = new A; v.push_back(twice("q"));
+  int r = v.size() + n + a->f(); delete a;
+  try { checked(100); } catch (std::exception &e) { r += 10; }
+  return r;
+}
+H
+b '0 1913xx' build
+b '0 1913xx' 'no change'
+sed -i 's/r += 10/r += 20/' b.cc; b '0 2913xx' 'function edit' 'only functions of'
+sed -i 's/n = 5/n = 7/' b.cc; b '0 3113xx' 'source edit'
+sed -i 's/return s + s/return s + "-" + s/' h.h; b '0 3113x-x' 'header edit' 'only functions of'
+sed -i 's/int r = /int r = zz + /' b.cc; b '1 3113x-x' error 'zz'
+sed -i 's/zz + //' b.cc; b '0 3113x-x' 'after the error'
+exit $bad

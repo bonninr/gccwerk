@@ -1,0 +1,44 @@
+# Measurements
+
+All times are in seconds, from the command to the linked program, with `-O0`. The edits change the body of one function (`bench/17-projects.py` for Jolt Physics and Bullet, `bench/07-edits.sh` for RocksDB). After an edit, GCC compiles the files that include the edited one, as Make would. The three compilers took turns. Each time is the middle of three runs, except for the full builds with GCC and all RocksDB times, which are single runs. A dash means that the program did not build or that there is no measurement.
+
+The programs of all compilers gave the same output. For Jolt Physics that is its own test program with 85,957 assertions.
+
+## 8 threads
+
+Intel Core i7-9700, 8 GB of memory, Ubuntu 24.04 in WSL2. GCC and FTLC were measured with an earlier version of gccwerk, on the same day.
+
+| | GCC 16.2 | FTLC 0.5.3 | gccwerk |
+|---|---:|---:|---:|
+| RocksDB 10.10.1, full build | 336 | – | **62.3** |
+| RocksDB, function edit in `coding.cc` | 1.7 (compile only) | – | **0.37** |
+| RocksDB, function edit in `memtable.cc` | 5.6 (compile only) | – | **0.44** |
+| RocksDB, function edit in `version_set.cc` | 11.8 (compile only) | – | **0.60** |
+| RocksDB, function edit in `db_impl.cc` | 13.5 (compile only) | – | **0.43** |
+| RocksDB, new function in `version_set.cc` | – | – | **2.40** |
+| Jolt Physics, full build | 81.0 | **4.24** | 20.3 |
+| Jolt Physics, function edit | 2.83 | 4.24 | **0.15** |
+| Jolt Physics, header that few files use | 4.57 | 4.23 | **0.14** |
+| Jolt Physics, header that all files use | 82.8 | **4.14** | 12.5 |
+| Bullet, full build | 14.9 | **0.53** | 5.89 |
+| Bullet, function edit | 0.99 | 0.60 | **0.10** |
+| Bullet, header that few files use | 1.22 | 0.62 | **0.09** |
+| Bullet, header that all files use | 12.9 | 0.61 | **0.10** |
+
+## 20 threads
+
+Intel Xeon E5-2673 v4 with 20 threads available, 64 GB of memory. This run came before faster header loading and before the change that limits edits of inlined functions to the files that use them.
+
+| | GCC 16.2 | FTLC 0.5.3 | gccwerk |
+|---|---:|---:|---:|
+| RocksDB 10.10.1, full build | 104 | – | **36.1** |
+| RocksDB, header `compaction_job.h` | – | – | 14.7 |
+| RocksDB, comment in `coding.h` | – | – | 29.9 |
+| Jolt Physics, full build | 38.6 | **4.62** | 17.9 |
+| Jolt Physics, function edit | 3.60 | 4.47 | **0.24** |
+| Jolt Physics, header that few files use | 5.11 | 4.59 | **0.20** |
+| Jolt Physics, header that all files use | 38.6 | **4.58** | 12.4 |
+| Bullet, full build | 7.60 | **0.70** | 4.60 |
+| Bullet, function edit | 1.14 | 0.67 | **0.17** |
+| Bullet, header that few files use | 1.40 | 0.67 | **0.16** |
+| Bullet, header that all files use | 7.54 | 0.65 | **0.15** |

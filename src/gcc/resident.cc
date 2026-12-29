@@ -956,9 +956,16 @@ start_compiler (char **field)
   posix_spawn_file_actions_t actions;
   posix_spawn_file_actions_init (&actions);
   posix_spawn_file_actions_adddup2 (&actions, ends[0], 0);
+  /* The command of g++, one word in each line.  */
   const char *as = getenv ("GCCPLUS_AS");
-  char *args[] = { xstrdup (as ? as : "as"), xstrdup ("--64"), xstrdup ("-o"), object, NULL };
-  if (int e = posix_spawnp (&assembler, args[0], &actions, NULL, args, environ))
+  char *words = xstrdup (as ? as : "as\n");
+  auto_vec<char *> args;
+  for (char *w = strtok (words, "\n"); w; w = strtok (NULL, "\n"))
+    args.safe_push (w);
+  args.safe_push (xstrdup ("-o"));
+  args.safe_push (object);
+  args.safe_push (NULL);
+  if (int e = posix_spawnp (&assembler, args[0], &actions, NULL, args.address (), environ))
     fatal_error (UNKNOWN_LOCATION, "cannot start %qs: %s", args[0], xstrerror (e));
   close (ends[0]);
   main_input_filename = path;

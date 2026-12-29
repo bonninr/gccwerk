@@ -1,6 +1,8 @@
 #!/bin/bash
 # Three small files: build, no change, edit, header edit, error, fix
-W=${W:-/root/gccplus}; export PATH=$W/stock/bin:$PATH LD_LIBRARY_PATH=$W/stock/lib64 GCCPLUS_CC1=${GCCPLUS_CC1:-$W/b-dev/gcc/cc1plus}
+W=${W:-/root/gccplus}
+if [ -z "$PACKAGE" ]; then export PATH=$W/stock/bin:$PATH LD_LIBRARY_PATH=$W/stock/lib64 GCCPLUS_CC1=${GCCPLUS_CC1:-$W/b-dev/gcc/cc1plus}
+else W=$PACKAGE/bin; export PATH=$PACKAGE/lib/gccwerk/bin:$PATH LD_LIBRARY_PATH=$PACKAGE/lib/gccwerk/lib64; fi # an installed package
 D=$(mktemp -d); cd $D
 printf '#pragma once\n#include <string>\n#include <vector>\ninline std::string twice(const std::string &s) { return s + s; }\nstruct A { virtual ~A() {} virtual int f() { return 1; } };\nint use(std::vector<std::string> &);\n' > h.h
 printf '#include <iostream>\n#include "h.h"\nint main() { std::vector<std::string> v{"a", twice("b")}; A a; std::cout << use(v) << a.f() << twice("x") << __LINE__ << "\\n"; }\n' > a.cc

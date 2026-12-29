@@ -1,6 +1,8 @@
 #!/bin/bash
 # Files that change macros around shared headers must behave as with plain GCC
-W=${W:-/root/gccplus}; export PATH=$W/stock/bin:$PATH LD_LIBRARY_PATH=$W/stock/lib64 GCCPLUS_CC1=${GCCPLUS_CC1:-$W/b-dev/gcc/cc1plus}
+W=${W:-/root/gccplus}
+if [ -z "$PACKAGE" ]; then export PATH=$W/stock/bin:$PATH LD_LIBRARY_PATH=$W/stock/lib64 GCCPLUS_CC1=${GCCPLUS_CC1:-$W/b-dev/gcc/cc1plus}
+else W=$PACKAGE/bin; export PATH=$PACKAGE/lib/gccwerk/bin:$PATH LD_LIBRARY_PATH=$PACKAGE/lib/gccwerk/lib64; fi # an installed package
 D=$(mktemp -d); cd $D
 printf '#ifndef H\n#define H\n#ifdef MODE\nconst int mode = 1;\n#else\nconst int mode = 0;\n#endif\ntemplate <class T> int size_of(T) { return sizeof(T); }\n#endif\n' > h.h
 printf '#pragma once\n#include "h.h"\n#include <cassert>\n' > outer.h

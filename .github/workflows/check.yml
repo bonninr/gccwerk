@@ -1,0 +1,30 @@
+# A quick check of each change: the patch fits GCC, the server compiles for each processor, and the scripts have no errors
+name: check
+on:
+  push:
+    branches: [main]
+    paths: ['src/**', 'tests/**', 'build.sh', '.github/**']
+  pull_request:
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Scripts
+        run: |
+          shellcheck -S error build.sh tests/*.sh .github/*.sh bench/*.sh
+          python3 -m py_compile src/gcc/apply.py .github/systems.py bench/*.py
+          ! grep -rlI $'\r' --exclude-dir=.git .
+      - name: Server
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq g++-14 g++-14-{aarch64,riscv64,powerpc64le,s390x}-linux-gnu > /dev/null
+          for c in g++-14 {aarch64,riscv64,powerpc64le,s390x}-linux-gnu-g++-14; do echo $c; $c -std=c++20 -O1 -Wall -Wextra -Werror -c -o /dev/null src/gccplus.cc; done
+      - name: Patch
+        run: |
+          curl -sSfL --retry 3 https://ftp.gnu.org/gnu/gcc/gcc-16.2.0/gcc-16.2.0.tar.xz | tar xJ
+          python3 src/gcc/apply.py gcc-16.2.0
