@@ -1,29 +1,29 @@
 # Measurements
 
-All times are in seconds, from the command to the linked program, with `-O0`. The edits change the body of one function (`bench/17-projects.py` for Jolt Physics and Bullet, `bench/07-edits.sh` for RocksDB). After an edit, GCC compiles the files that include the edited one, as Make would. The three compilers took turns. Each time is the middle of three runs, except for the full builds with GCC and all RocksDB times, which are single runs. A dash means that the program did not build or that there is no measurement.
+All times are in seconds, from the command to the linked program, with `-O0`. The edits change the body of one function (`bench/17-projects.py` for Jolt Physics and Bullet, `bench/07-edits.sh` for RocksDB). After an edit, GCC compiles the files that include the edited one, as Make would. The three compilers took turns. Each time is the middle of three runs, except for the full builds with GCC and the edits of RocksDB, which are single runs. A dash means that the program did not build or that there is no measurement.
 
 The programs of all compilers gave the same output. For Jolt Physics that is its own test program with 85,957 assertions.
 
 ## 8 threads
 
-Intel Core i7-9700, 8 GB of memory, Ubuntu 24.04 in WSL2. GCC and FTLC were measured with an earlier version of gccwerk, on the same day.
+Intel Core i7-9700, 8 GB of memory, Ubuntu 24.04 in WSL2. GCC, FTLC and the edits of RocksDB were measured with an earlier version of gccwerk. The other times are from the compiler with a profile, as `build.sh` makes it.
 
 | | GCC 16.2 | FTLC 0.5.3 | gccwerk |
 |---|---:|---:|---:|
-| RocksDB 10.10.1, full build | 336 | – | **62.3** |
+| RocksDB 10.10.1, full build | 336 | – | **34.7** |
 | RocksDB, function edit in `coding.cc` | 1.7 (compile only) | – | **0.37** |
 | RocksDB, function edit in `memtable.cc` | 5.6 (compile only) | – | **0.44** |
 | RocksDB, function edit in `version_set.cc` | 11.8 (compile only) | – | **0.60** |
 | RocksDB, function edit in `db_impl.cc` | 13.5 (compile only) | – | **0.43** |
 | RocksDB, new function in `version_set.cc` | – | – | **2.40** |
-| Jolt Physics, full build | 81.0 | **4.24** | 20.3 |
-| Jolt Physics, function edit | 2.83 | 4.24 | **0.15** |
-| Jolt Physics, header that few files use | 4.57 | 4.23 | **0.14** |
-| Jolt Physics, header that all files use | 82.8 | **4.14** | 12.5 |
-| Bullet, full build | 14.9 | **0.53** | 5.89 |
+| Jolt Physics, full build | 81.0 | **4.24** | 13.3 |
+| Jolt Physics, function edit | 2.83 | 4.24 | **0.20** |
+| Jolt Physics, header that few files use | 4.57 | 4.23 | **0.19** |
+| Jolt Physics, header that all files use | 82.8 | **4.14** | 7.34 |
+| Bullet, full build | 14.9 | **0.53** | 3.48 |
 | Bullet, function edit | 0.99 | 0.60 | **0.10** |
 | Bullet, header that few files use | 1.22 | 0.62 | **0.09** |
-| Bullet, header that all files use | 12.9 | 0.61 | **0.10** |
+| Bullet, header that all files use | 12.9 | 0.61 | **0.08** |
 
 ## 20 threads
 

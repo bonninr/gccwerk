@@ -87,7 +87,7 @@ def change(n):
     return kind, None
 
 
-bad, objects, own, waited = 0, 0, [], 0
+bad, objects, own, waited, chances = 0, 0, [], 0, 0
 try:
     with concurrent.futures.ThreadPoolExecutor(6) as pool:
         for n in range(edits + 1):
@@ -99,6 +99,7 @@ try:
             compiled = re.search(r'identical: (\d+) files, compile ([\d.]+) s .*?(\d+) compilers wait', said)
             wrong = results.count('DIFFERS') and (code == 0 or 'error' not in results) or (code != 0) != ('error' in results)
             waited += bool(compiled and int(compiled[3]))
+            chances += kind == 'source' and code == 0
             if kind == 'source' and compiled and compiled[1] == '1':
                 own.append(float(compiled[2]))
             print(f'{n} {kind}: exit {code}, {seconds:.2f} s, ' + (f'{compiled[1]} compiled, {compiled[3]} wait, ' if compiled else '') + ', '.join(f'{results.count(x)} {x}' for x in sorted(set(results))) + (' WRONG' if wrong else ''), flush=True)
@@ -111,7 +112,7 @@ finally:
     subprocess.run([gccplus, '-stop', '-objdir', top + '/o'], env=env, cwd=top)
     if not bad:
         shutil.rmtree(top)
-if not waited:
+if chances > 1 and not waited:
     bad += 1
     print('no compiler ever waited: WRONG')
 print(f'seed {seed} {level}: {objects} identical objects, {bad} wrong, a compiler waits after {waited} builds; one edited file: {sorted(own)}')

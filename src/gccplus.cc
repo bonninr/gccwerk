@@ -22,12 +22,15 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <numeric>
 #include <poll.h>
 #include <set>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <sys/eventfd.h>
 #include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
@@ -222,6 +225,7 @@ static struct {
   std::deque<string> finished;        // answers of compilers that came meanwhile
 } g;
 static void start_early(int layer);
+static int early_event();
 
 static void stamp(const char *what) {
   static const bool on = getenv("GCCPLUS_TIMES");
@@ -505,9 +509,10 @@ static int layer_ready(int k, vector<size_t> *without = nullptr) {
   };
   for (string m;;) {
     if (k) start_early(k - 1);
-    pollfd all[max_layers];
+    pollfd all[max_layers + 1];
     for (int j = 0; j <= k; ++j) all[j] = {g.fds[j][0], POLLIN, 0};
-    poll(all, k + 1, 200);
+    all[k + 1] = {early_event(), POLLIN, 0};
+    poll(all, k + 2, 200);
     if (all[k].revents) {
       if (next(0)) return errors;
       continue;
@@ -682,15 +687,41 @@ static bool misfit(const File &f) {
   return false;
 }
 
-static bool compile_plain(size_t i, string &log) {
-  File &f = g.files[i];
-  const string deps = object(i, ".d");
+// Files without shared headers compile in processes of their own, next to the others. A thread waits for each.
+struct Plain { std::thread thread; string log; bool good = false; };
+static struct {
+  std::mutex lock;
+  std::deque<size_t> done;
+  int event = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+} plain_ones;
+
+static std::unique_ptr<Plain> start_plain(size_t i) {
   vector<string> cmd = {g.gcc};
+  static const string own = [] { // once: another g++ may just start this compiler
+    const char *c = getenv("GCCPLUS_CC1");
+    if (!c) return string();
+    const string folder = fs::absolute(g.objdir) / "cc1";
+    std::error_code e;
+    fs::create_directories(folder, e), fs::remove(folder + "/cc1plus", e), fs::create_symlink(c, folder + "/cc1plus", e);
+    return "-B" + folder;
+  }();
+  if (!own.empty()) cmd.push_back(own); // the same compiler as for the other files
   cmd.insert(cmd.end(), g.flags.begin(), g.flags.end());
-  for (string a : {string("-c"), string("-MD"), string("-MF"), deps, string("-o"), object(i, ".new.o"), f.path}) cmd.push_back(a);
-  if (run(cmd, &log)) return false;
+  for (string a : {string("-c"), string("-MD"), string("-MF"), object(i, ".d"), string("-o"), object(i, ".new.o"), g.files[i].path}) cmd.push_back(a);
+  auto r = std::make_unique<Plain>();
+  r->thread = std::thread([i, cmd, p = r.get()] {
+    p->good = !run(cmd, &p->log);
+    std::lock_guard<std::mutex> hold(plain_ones.lock);
+    plain_ones.done.push_back(i);
+    if (eventfd_write(plain_ones.event, 1)) {}
+  });
+  return r;
+}
+// Takes over what such a compiler wrote.
+static bool plain_result(size_t i) {
+  File &f = g.files[i];
   string text;
-  read_file(deps, text);
+  read_file(object(i, ".d"), text);
   f.notes.clear(), f.needs_of = 0;
   for (size_t at = text.find(':') + 1; at < text.size();) {
     at = text.find_first_not_of(" \\\n", at);
@@ -951,7 +982,9 @@ struct Jobs {
   vector<size_t> todo;   // the largest first
   vector<char> begun;    // by place in todo
   std::set<size_t> running;
-  vector<size_t> plain;  // for later, without shared headers
+  std::deque<size_t> plain; // to compile without shared headers
+  std::map<size_t, std::unique_ptr<Plain>> running_plain;
+  bool good = true;      // no error in those
   bool background = false, stopped = false;
 };
 static Jobs prepare_jobs(vector<size_t> todo, bool whole, bool background) {
@@ -1014,6 +1047,7 @@ static void finish_job(Jobs &jobs, const string &m) {
   if (jobs.todo.size() == 1) stamp("compiler ended");
   File &f = g.files[i];
   f.time = now() - f.start, f.user = user * 1e-6, f.kernel = kernel * 1e-6;
+  if (static const bool on = getenv("GCCPLUS_TIMES"); on && g.verbose) g.say += format("file %.3f %.3f %.3f %s\n", fmod(f.start, 1000), f.time, f.user + f.kernel, f.path.c_str());
   string log;
   read_file(object(i, ".log"), log);
   if (f.try_part && (status || !finish_part(i, log))) { // the next larger way
@@ -1031,69 +1065,162 @@ static void finish_job(Jobs &jobs, const string &m) {
   g.say += log;
   job_done(i);
 }
+static size_t active(const Jobs &jobs) { return jobs.running.size() + jobs.running_plain.size(); }
+// Files that do not fit the shared headers, or that have an error with them: to be sure of the error, they compile without.
+static void care_for_plain(Jobs &jobs, size_t limit) {
+  eventfd_t n;
+  if (eventfd_read(plain_ones.event, &n)) {}
+  std::deque<size_t> done;
+  { std::lock_guard<std::mutex> hold(plain_ones.lock); done.swap(plain_ones.done); }
+  for (size_t i : done) {
+    const auto p = std::move(jobs.running_plain.extract(i).mapped());
+    p->thread.join();
+    File &f = g.files[i];
+    g.say += p->log;
+    f.time = now() - f.start;
+    if (!p->good || !plain_result(i)) { jobs.good = false; continue; }
+    if (g.verbose && f.plain) g.say += "a macro of the shared headers changes in " + f.path + "\n";
+    else if (g.verbose) {
+      string log;
+      read_file(object(i, ".log"), log);
+      g.say += "without shared headers: " + f.path + "\n" + log.substr(0, 600) + "\n";
+    }
+    if (static const bool on = getenv("GCCPLUS_TIMES"); on && g.verbose) g.say += format("file %.3f %.3f 0 %s\n", fmod(f.start, 1000), f.time, f.path.c_str());
+    f.plain = true, f.keep = false;
+    job_done(i);
+  }
+  for (; !jobs.plain.empty() && active(jobs) < limit; jobs.plain.pop_front()) {
+    const size_t i = jobs.plain.front();
+    g.files[i].keep = g.files[i].try_part = false, g.files[i].start = now();
+    leave_claims({i}); // what the first try claimed is free
+    jobs.running_plain[i] = start_plain(i);
+  }
+}
+
+// How much text of headers a file still has to read itself if it starts before all layers are there.
+static struct {
+  std::unordered_map<string, int> number;
+  vector<vector<int>> includes;
+  vector<size_t> size;
+  vector<vector<int>> of_file; // all that it includes, by its place in g.files
+  vector<vector<int>> of_group;
+  vector<char> loaded;
+} reach;
+
+static int reach_number(const string &path) {
+  const auto [it, added] = reach.number.try_emplace(path, int(reach.size.size()));
+  const int n = it->second;
+  if (!added) return n;
+  reach.size.push_back(0), reach.includes.push_back({});
+  std::error_code e;
+  const size_t size = fs::file_size(path, e);
+  vector<int> direct;
+  for (auto &d : vector<Directive>(scan(path).all))
+    if (d.kind != 'm')
+      if (const string p = find_header(d, path); !p.empty()) direct.push_back(reach_number(p));
+  reach.size[n] = e ? 0 : size, reach.includes[n] = std::move(direct);
+  return n;
+}
+static vector<int> reached_from(vector<int> todo) {
+  vector<char> seen(reach.size.size());
+  vector<int> all;
+  while (!todo.empty()) {
+    const int n = todo.back();
+    todo.pop_back();
+    if (std::exchange(seen[n], 1)) continue;
+    all.push_back(n);
+    todo.insert(todo.end(), reach.includes[n].begin(), reach.includes[n].end());
+  }
+  return all;
+}
+static void measure_reach() {
+  vector<int> files;
+  for (auto &f : g.files) files.push_back(reach_number(whole_path(f.path)));
+  vector<vector<int>> groups;
+  for (auto &group : g.groups) {
+    groups.emplace_back();
+    for (auto &h : group)
+      if (const string p = h[0] == '"' ? h.substr(1, h.size() - 2) : find_header({'a', h.substr(1, h.size() - 2)}, ""); !p.empty()) groups.back().push_back(reach_number(p));
+  }
+  for (size_t i = 0; i < files.size(); ++i) reach.of_file.push_back(reached_from(reach.includes[files[i]]));
+  for (auto &group : groups) reach.of_group.push_back(reached_from(group));
+  reach.loaded.assign(reach.size.size(), 0);
+  if (g.verbose && getenv("GCCPLUS_TIMES")) {
+    vector<char> there = reach.loaded;
+    for (auto &group : reach.of_group) {
+      size_t all = 0;
+      for (int n : group) if (!std::exchange(there[n], 1)) all += reach.size[n];
+      g.say += format("layer with %zu bytes\n", all);
+    }
+  }
+}
+
 static Jobs *early = nullptr;
-// While the layers after this one load: files that need none of their headers.
+// While the layers after this one load: files that need none of their headers, and those that fit no shared headers.
 static void start_early(int layer) {
   if (!early || g.pending.empty()) return;
   for (; !g.finished.empty(); g.finished.pop_front()) finish_job(*early, g.finished.front());
-  if (layer < 1) return;
-  for (size_t p = 0; p < early->todo.size() && early->running.size() + 1 < g.jobs; ++p) {
+  if (static size_t looked = 0; looked != g.layers.size()) {
+    looked = g.layers.size(), g.words.clear();
+    for (size_t p = 0; p < early->todo.size(); ++p)
+      if (!early->begun[p] && misfit(g.files[early->todo[p]])) g.files[early->todo[p]].plain = true, start_job(*early, p, layer);
+    g.words.clear();
+  }
+  care_for_plain(*early, g.jobs - 1);
+  for (size_t p = 0; p < early->todo.size() && active(*early) + 1 < g.jobs; ++p) {
     if (early->begun[p]) continue;
     auto &own = g.files[early->todo[p]].shared;
     if (std::none_of(own.begin(), own.end(), [](auto &h) { return g.pending.count(h); })) start_job(*early, p, layer), g.words.clear();
   }
+  // Processors that have nothing to do until the next layer is there: files that need only a little more than what is loaded.
+  static const size_t most = getenv("GCCPLUS_EARLY") ? atoi(getenv("GCCPLUS_EARLY")) : 100000;
+  if (layer < 1 || reach.of_file.empty()) return;
+  for (size_t k = 0; int(k) < layer && k < reach.of_group.size(); ++k) for (int n : reach.of_group[k]) reach.loaded[n] = 1;
+  while (active(*early) + 1 < g.jobs) {
+    size_t best = early->todo.size(), least = most;
+    for (size_t p = 0; p < early->todo.size(); ++p) {
+      if (early->begun[p]) continue;
+      size_t own = 0;
+      for (int n : reach.of_file[early->todo[p]]) if (!reach.loaded[n]) own += reach.size[n];
+      if (own < least) best = p, least = own;
+    }
+    if (best == early->todo.size()) break;
+    if (g.verbose && getenv("GCCPLUS_TIMES")) g.say += format("early in layer %d, %zu bytes more: %s\n", layer, least, g.files[early->todo[best]].path.c_str());
+    start_job(*early, best, layer), g.words.clear();
+  }
 }
+static int early_event() { return early ? plain_ones.event : -1; }
 
 static bool compile(vector<size_t> todo, bool whole = false, bool background = false, Jobs *begun = nullptr) {
   Jobs own;
   if (!begun) own = prepare_jobs(std::move(todo), whole, background), begun = &own;
   Jobs &jobs = *begun;
-  vector<size_t> &plain = jobs.plain;
-  bool ok = true;
   if (jobs.todo.size() == 1) stamp("asks");
   const int k = int(g.layers.size()) - 1;
-  if (k < 0) plain.insert(plain.end(), jobs.running.begin(), jobs.running.end()), jobs.running.clear(); // they ended with it
+  if (k < 0) jobs.plain.insert(jobs.plain.end(), jobs.running.begin(), jobs.running.end()), jobs.running.clear(); // they ended with it
   for (size_t next = 0;;) {
     for (; !g.finished.empty(); g.finished.pop_front()) finish_job(jobs, g.finished.front());
-    for (; next < jobs.todo.size() && jobs.running.size() < g.jobs; ++next)
+    if (!background) care_for_plain(jobs, g.jobs);
+    for (; next < jobs.todo.size() && active(jobs) < g.jobs; ++next)
       if (!jobs.begun[next]) start_job(jobs, next, k);
-    if (jobs.running.empty() && next == jobs.todo.size()) break;
-    if (jobs.running.empty()) continue;
+    if (!active(jobs) && next == jobs.todo.size() && (background || jobs.plain.empty())) break;
+    if (!active(jobs) || (!background && !jobs.plain.empty() && active(jobs) < g.jobs)) continue;
     pollfd all[max_layers + 1];
     for (int j = 0; j <= k; ++j) all[j] = {g.fds[j][0], POLLIN, 0};
-    all[k + 1] = {g.listener, POLLIN, 0};
-    const int n = poll(all, k + 1 + background, background ? -1 : 60000);
+    all[k + 1] = {background ? g.listener : plain_ones.event, POLLIN, 0};
+    const int n = poll(all, k + 2, background || jobs.running.empty() ? -1 : 60000);
     if (background && all[k + 1].revents && !jobs.stopped) jobs.stopped = true, ask(k, {"Z"});
-    if (!n) { g.say += "gccplus: the compiler process does not answer\n"; drop_layers(0); return false; }
+    if (!n) {
+      g.say += "gccplus: the compiler process does not answer\n";
+      for (auto &[i, p] : jobs.running_plain) p->thread.join();
+      jobs.running_plain.clear(), plain_ones.done.clear();
+      drop_layers(0);
+      return false;
+    }
     for (int j = 0; j <= k; ++j)
       if (string m; all[j].revents && hear(j, m, 0)) finish_job(jobs, m);
   }
-  const bool stopped = jobs.stopped;
-  if (background && (stopped || !plain.empty())) return false;
-  // Without shared headers: to be sure of an error, and for files that do not fit them. What the first try claimed is free.
-  for (size_t i : plain) g.files[i].keep = g.files[i].try_part = false;
-  if (!plain.empty()) leave_claims(plain);
-  std::atomic<size_t> at = 0;
-  vector<string> logs(plain.size());
-  vector<char> good(plain.size());
-  vector<std::thread> all;
-  for (unsigned t = 0; t < std::min<size_t>(g.jobs, plain.size()); ++t)
-    all.emplace_back([&] { for (size_t n; (n = at++) < plain.size();) good[n] = compile_plain(plain[n], logs[n]); });
-  for (auto &t : all) t.join();
-  for (size_t n = 0; n < plain.size(); ++n) {
-    File &f = g.files[plain[n]];
-    g.say += logs[n];
-    if (!good[n]) { ok = false; continue; }
-    if (g.verbose && f.plain) g.say += "a macro of the shared headers changes in " + f.path + "\n";
-    else if (g.verbose) {
-      string log;
-      read_file(object(plain[n], ".log"), log);
-      g.say += "without shared headers: " + f.path + "\n" + log.substr(0, 600) + "\n";
-    }
-    f.plain = true, f.keep = false;
-    job_done(plain[n]);
-  }
-  return ok;
+  return background ? !jobs.stopped && jobs.plain.empty() : jobs.good;
 }
 
 // For headers where only bodies of functions changed: compiles those functions once for the program, as every other object
@@ -1261,6 +1388,8 @@ static bool build() {
     vector<size_t> all(g.files.size());
     std::iota(all.begin(), all.end(), size_t(0));
     first = prepare_jobs(std::move(all), false, false), early = &first;
+    measure_reach();
+    stamp("headers chosen");
     load_layers();
     early = nullptr;
   }

@@ -452,6 +452,15 @@ collect_sleepers (symtab_node *node, auto_vec<symtab_node *> &all)
 {
   all.truncate (0);
   all.safe_push (node);
+  if (!node->definition)
+    /* Only declared so far: whoever defines or uses it asks for its node.  */
+    return !node->alias && !node->analyzed && !node->aux && !node->ref_by_asm
+	   && !node->force_output && !node->same_comdat_group
+	   && !node->num_references () && !node->referred_to_p ()
+	   && !node->in_init_priority_hash
+	   && unknown_function_p (node)
+	   && !dyn_cast <cgraph_node *> (node)->dispatcher_function
+	   && DECL_ASSEMBLER_NAME_SET_P (node->decl);
   for (unsigned i = 0; i < all.length (); i++)
     {
       symtab_node *n = all[i];
@@ -521,7 +530,8 @@ symtab_sleep (void)
       next = safe_as_a <symtab_node *> (node->next);
       if (varpool_node *v = dyn_cast <varpool_node *> (node))
 	{
-	  if (!v->definition && !v->alias && !v->analyzed && !v->aux
+	  if ((!v->definition || (DECL_COMDAT (v->decl) && !v->needed_p ()))
+	      && !v->alias && !v->analyzed && !v->aux
 	      && !v->ref_by_asm && !v->force_output && !v->num_references ()
 	      && !v->referred_to_p () && !v->same_comdat_group
 	      && !v->in_init_priority_hash && !DECL_HARD_REGISTER (v->decl)
@@ -775,14 +785,29 @@ constant_type_sizes_p (tree type)
   return true;
 }
 
+/* Whether no type is ever freed.  */
+bool types_stay;
+
 void
 gimplify_type_sizes (tree type, gimple_seq *list_p)
 {
   if (type == NULL || type == error_mark_node)
     return;
-  if (!TYPE_SIZES_GIMPLIFIED (TYPE_MAIN_VARIANT (type))
-      && constant_type_sizes_p (TYPE_MAIN_VARIANT (type)))
-    return;
+  if (!TYPE_SIZES_GIMPLIFIED (TYPE_MAIN_VARIANT (type)))
+    {
+      /* The types that this process has checked.  Nothing is collected while
+	 headers are shared, so that an address stays that of its type.  */
+      static tree checked[1 << 12];
+      tree main = TYPE_MAIN_VARIANT (type);
+      tree *seen = &checked[((uintptr_t) main >> 3) * 0x9e3779b97f4a7c15ull >> 52];
+      if (*seen == main && types_stay)
+	return;
+      if (constant_type_sizes_p (main))
+	{
+	  *seen = main;
+	  return;
+	}
+    }
 '''))
 edit('gcc/cgraphunit.cc',
      ("	  && DECL_EXTERNAL (node->decl))\n	TREE_READONLY (node->decl) = 0;\n", "	  && DECL_EXTERNAL (node->decl) && TREE_READONLY (node->decl))\n	TREE_READONLY (node->decl) = 0;\n"),

@@ -9,6 +9,8 @@ make -pn -f src.mk 2> /dev/null | sed -n 's/^LIB_SOURCES = //p' | tr ' ' '\n' | 
 mapfile -t S < /tmp/lib.txt; S+=(examples/simple_example.cc); ms() { echo $((($(date +%s%N) - $1) / 1000000)) ms; }
 case $what in
   list) printf '%s\n' "${S[@]}" | wc -l ;;
+  files) echo "${S[@]}" ;;
+  flags) echo "${FL[@]}" ;;
   stock) O=$W/o-stock; mkdir -p $O; t=$(date +%s%N)
     printf '%s\n' "${S[@]}" | xargs -P$J -I{} sh -c 'f={}; g++ "$@" -c $f -o '$O'/$(echo $f | tr / _).o || echo failed $f' _ "${FL[@]}"
     echo "compile $(ms $t)"; t=$(date +%s%N); g++ -fuse-ld=mold -o $O/app $O/*.o -lpthread -ldl; echo "link $(ms $t)"; $O/app; echo "exit $?" ;;

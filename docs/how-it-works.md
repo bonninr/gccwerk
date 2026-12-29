@@ -6,13 +6,13 @@
 
 The server starts one GCC and lets it parse the headers that several files include. This happens in layers: system headers first, then the headers of the project in groups. Each layer is a process, forked from the one below it, that waits with everything parsed.
 
-To compile a file, the last layer forks. The child has all declarations in memory and reads only the source file. After a header changed, the layers from that header on load again, and the ones below stay. In a full build, a file starts as soon as the layer with its last shared header is ready.
+To compile a file, the last layer forks. The child has all declarations in memory and reads only the source file. After a header changed, the layers from that header on load again, and the ones below stay. In a full build, a file starts as soon as the layer with its last shared header is ready. While processors have nothing to do, files that lack only a little text start too and read it themselves.
 
-Most functions of the headers are not used in a given file. The layer takes these out of the lists that GCC walks for each file, and the first use puts a function back. Memory that a compiler writes to comes from large pages of its own, so that it copies few pages of the layer.
+Most functions of the headers are not used in a given file. The layer takes these, and unused variables, out of the lists that GCC walks for each file. The first use puts them back. Memory that a compiler writes to comes from large pages of its own, so that it copies few pages of the layer.
 
 Some headers have an error without the text before them. While a layer loads, a copy of the process waits a few headers behind. When a header has an error, that copy goes on without it. The files that need such a header read it themselves.
 
-A file that defines macros before its includes can see other text in a header. `gccplus` finds these files and compiles them without shared headers.
+A file that defines macros before its includes can see other text in a header. `gccplus` finds these files and compiles them without shared headers, next to the others. A file that has an error with the shared headers compiles that way too.
 
 ## One copy of each function
 
@@ -34,4 +34,10 @@ For a new body of a function in a header, the last layer forks a compiler that r
 
 ## Changes to GCC
 
-`src/gcc/apply.py` adds hooks to 15 files of GCC, and `src/gcc/resident.cc` has the code behind them. Without the server, this GCC works like the original.
+`src/gcc/apply.py` adds hooks to 16 files of GCC, and `src/gcc/resident.cc` has the code behind them. Without the server, this GCC works like the original.
+
+## Identical objects
+
+With `-identical`, every object has the same bytes as the one from plain GCC 16.2. Files share nothing, and each compiler gets the command that `g++` prints. The first edit of a file starts a compiler that reads the file up to a line below its last `#include` and waits there. For this edit and the next ones, a fork of it reads the rest.
+
+The server knows all files that a compiler read, and all places where it looked for a header in vain. If one of them changes, or the text above the waiting place, the file compiles from the start. So does a file that uses the date or the time.

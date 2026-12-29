@@ -3,7 +3,6 @@
 // Nothing here is shared between files, and the compilers get the commands that g++ prints. The first edit of a file starts a
 // compiler that reads the file up to a line below its last #include and waits there. For this edit and later ones a copy of it
 // reads the rest (resident_wait in resident.cc). Whatever is not certain compiles from the start.
-#include <mutex>
 #include <sys/resource.h>
 
 namespace identical {

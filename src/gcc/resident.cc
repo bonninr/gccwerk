@@ -50,6 +50,7 @@ extern void (*compiled_hook) (void);
 extern tree cdtor_comdat_group (tree, tree);
 static void start_process (void);
 extern void resident_prepare_functions (void);
+extern bool types_stay;
 
 bool resident_at_step = false;
 bool resident_active = false;
@@ -1138,6 +1139,7 @@ check_nothrow (void)
 static void
 start_compiler (char **field)
 {
+  types_stay = true;
   unit = atoi (field[1]);
   resident_function_mode = field[0][0] == 'F';
   resident_bodies_mode = field[0][0] == 'B';

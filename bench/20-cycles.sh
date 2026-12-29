@@ -1,11 +1,13 @@
 #!/bin/bash
 # Processor cycles of a full build, which depend less on other work of the machine than times do.
-# Usage: 20-cycles.sh PROJECT cc1plus ... (jolt or bullet; ROUNDS=2)
-W=${W:-/root/gccplus}; export PATH=$W/stock/bin:$PATH LD_LIBRARY_PATH=$W/stock/lib64; p=$1; shift; cd $W/cand/$p || exit 1
+# Usage: 20-cycles.sh PROJECT cc1plus ... (jolt, bullet or rocksdb; ROUNDS=2)
+W=${W:-/root/gccplus}; export PATH=$W/stock/bin:$PATH LD_LIBRARY_PATH=$W/stock/lib64; p=$1; shift; H=$(dirname "$(readlink -f "$0")")
+[ $p = rocksdb ] && cd $W/src/rocksdb || cd $W/cand/$p || exit 1
 P=$(ls /usr/lib/linux-tools/*/perf | head -1)
 case $p in
   jolt) F="-std=c++17 -I. -IUnitTests -DJPH_OBJECT_STREAM -mavx2 -mbmi -mpopcnt -mlzcnt -mf16c -mfma -O0 -w"; S=$(find Jolt UnitTests -name '*.cpp' | sort) ;;
   bullet) F="-std=c++17 -Isrc -O0 -w"; S=$(find src/LinearMath src/BulletCollision src/BulletDynamics -name '*.cpp' | sort) ;;
+  rocksdb) S="$(bash $H/03-rocksdb.sh files)"; F="$(bash $H/03-rocksdb.sh flags)" ;;
 esac
 for r in $(seq ${ROUNDS:-2}); do for c in "$@"; do
   rm -rf $W/o-cycles
