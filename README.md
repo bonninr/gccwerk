@@ -41,7 +41,15 @@ A dash means that the program did not build. Each edit changes the body of one f
 
 ## Quick start
 
-These commands are for Ubuntu 24.04. The build takes about 2.5 hours of processor time, or one hour with `--quick`, and the [platform guide](docs/platforms.md) covers other systems.
+The [release page](https://github.com/bonninr/gccwerk/releases) has archives for eight Linux systems. An archive contains the compiler, the C++ library and the linker, and runs from any folder. It needs the assembler and the C library of the system, on Ubuntu the packages `binutils` and `libc6-dev`.
+
+```sh
+curl -fLO https://github.com/bonninr/gccwerk/releases/download/v0.1.0/gccwerk-0.1.0-x86_64-linux.tar.xz
+tar xf gccwerk-0.1.0-x86_64-linux.tar.xz
+export PATH=$PWD/gccwerk-0.1.0-x86_64-linux/bin:$PATH
+```
+
+To build it from source instead, use these commands on Ubuntu 24.04. The build takes about 2.5 hours of processor time, or one hour with `--quick`, and the [platform guide](docs/platforms.md) covers other systems.
 
 ```sh
 sudo apt install g++ make m4 curl xz-utils bzip2 python3
@@ -56,8 +64,6 @@ gccplus -o app -- -std=c++20 -Iinclude src/*.cpp -lpthread && ./app
 ```
 
 The first call leaves a server running, which makes the next builds fast. `gccplus -stop` in the same folder ends it.
-
-The `packages` workflow builds the same thing as an archive for eight systems. An archive contains the compiler, the C++ library and the linker, and runs from any folder. It needs the assembler and the C library of the system, on Ubuntu the packages `binutils` and `libc6-dev`.
 
 ## Options
 
