@@ -44,9 +44,9 @@ A dash means that the program did not build. Each edit changes the body of one f
 The [release page](https://github.com/bonninr/gccwerk/releases) has archives for eight Linux systems. An archive contains the compiler, the C++ library and the linker, and runs from any folder. It needs the assembler and the C library of the system, on Ubuntu the packages `binutils` and `libc6-dev`.
 
 ```sh
-curl -fLO https://github.com/bonninr/gccwerk/releases/download/v0.1.0/gccwerk-0.1.0-x86_64-linux.tar.xz
-tar xf gccwerk-0.1.0-x86_64-linux.tar.xz
-export PATH=$PWD/gccwerk-0.1.0-x86_64-linux/bin:$PATH
+curl -fLO https://github.com/bonninr/gccwerk/releases/download/v0.1.1/gccwerk-0.1.1-x86_64-linux.tar.xz
+tar xf gccwerk-0.1.1-x86_64-linux.tar.xz
+export PATH=$PWD/gccwerk-0.1.1-x86_64-linux/bin:$PATH
 ```
 
 To build it from source instead, use these commands on Ubuntu 24.04. The build takes about 2.5 hours of processor time, or one hour with `--quick`, and the [platform guide](docs/platforms.md) covers other systems.
