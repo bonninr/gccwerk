@@ -95,6 +95,25 @@ printf '#include "v.h"\n#include "w.h"\nint other(const Base &b) { constexpr Las
 printf '#include "v.h"\nint third() { return base.g(); }\n' > imm/c.cc
 (cd imm && "$G" -once -fresh -v -o app -- -std=c++20 a.cc b.cc c.cc) > log 2>&1; imm/app; c=$?
 if [ $c = 25 ] && ! grep -q 'internal compiler\|[1-9][0-9]* not usable' log imm/gccplus.o/layers.log; then echo "ok: consteval virtual functions"; else bad=1; echo "WRONG: consteval virtual functions: $c"; head -c 3000 log; fi
+# Virtual functions of a template with two base classes, which a header calls: the file that has one also has its thunk
+mkdir -p thunks; cat > thunks/t.h <<'H'
+#pragma once
+struct First { virtual ~First() {} int x = 1; };
+struct Second { virtual ~Second() {} virtual int f(int) = 0; int y = 2; };
+struct Both : First, Second { ~Both() override; int f(int n) override; };
+template <class B> struct Tone : B { ~Tone() override { ++count; } int f(int n) override { return B::f(n) + 10; } static inline int count = 0; };
+struct Following : Tone<Both> { ~Following() override; virtual void more() {} };
+struct Calls : Following { int f(int n) override { return Following::f(n) + 100; } };
+struct Ends : Tone<Both> { ~Ends() override {} };
+int ask(Second *);
+int calls();
+int inherits();
+H
+printf '#include "t.h"\nBoth::~Both() {}\nint Both::f(int n) { return n + y; }\nFollowing::~Following() {}\nint ask(Second *s) { int r = s->f(4); delete s; return r; }\nint main() { return calls() + inherits() + Tone<Both>::count; }\n' > thunks/a.cc
+printf '#include "t.h"\nint calls() { return ask(new Calls); }\n' > thunks/b.cc
+printf '#include "t.h"\nstruct Plain : Following { int z = 0; };\nint inherits() { return ask(new Plain) + ask(new Ends); }\n' > thunks/c.cc
+(cd thunks && "$G" -once -fresh -v -o app -- -std=c++20 a.cc b.cc c.cc) > log 2>&1; thunks/app; c=$?
+if [ $c = 151 ] && ! grep -q 'internal compiler\|compile again' log; then echo "ok: thunks of a template"; else bad=1; echo "WRONG: thunks of a template: $c"; head -c 3000 log; fi
 # The register costs that the compiler knows from earlier instructions are those that it would find again
 cat > costs.cc <<'H'
 #include <algorithm>

@@ -310,6 +310,9 @@ resident_prepare_functions (void)
       if (TREE_ASM_WRITTEN (decl)) /* its clones have the code */
 	continue;
       cgraph_node *n = cgraph_node::get_create (decl);
+      /* Without a linkage so far, a template function has no thunks.  */
+      if (n->definition)
+	emit_associated_thunks (decl);
       if (DECL_NOT_REALLY_EXTERN (decl) && DECL_COMDAT (decl) && n->definition)
 	{
 	  if (n->cpp_implicit_alias)
