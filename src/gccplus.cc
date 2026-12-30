@@ -1059,7 +1059,10 @@ static void finish_job(Jobs &jobs, const string &m) {
     jobs.todo.push_back(i), jobs.begun.push_back(false);
     return;
   }
-  if (status) { unlink(f.made.c_str()), jobs.plain.push_back(i); return; }
+  // Saved during a background compile: what it made is of no use, and what was there before still is.
+  string text;
+  const bool late = jobs.background && (!read_file(f.path, text) || text != f.reads);
+  if (status || late) { unlink(f.made.c_str()), jobs.plain.push_back(i); return; }
   f.notes.clear(), f.needs_of = 0;
   read_notes(object(i, ".notes"), &f.notes, whole_path(f.path));
   rename(f.made.c_str(), object(i, f.try_part ? ".part.o" : ".o").c_str());
