@@ -265,6 +265,11 @@ has_ptrmem (tree decl)
 	 && cp_walk_tree_without_duplicates (&DECL_INITIAL (decl), find_ptrmem_r, NULL);
 }
 
+/* The virtual tables of the layers with consteval functions.  Constant evaluation in the files still reads these entries,
+   so clear_consteval_vfns gets them at the end of each file.  */
+
+static vec<tree> layer_consteval_vtables;
+
 void
 resident_prepare_functions (void)
 {
@@ -272,7 +277,6 @@ resident_prepare_functions (void)
   symtab_node *node;
   /* The virtual tables that no key method decides about, which instantiates the functions in them.  */
   at_eof = 1;
-  auto_vec<tree> consteval_vtables;
   for (bool again = true; again;)
     {
       again = false;
@@ -280,7 +284,7 @@ resident_prepare_functions (void)
       for (unsigned i = keyed_classes->length (); keyed_classes->iterate (--i, &t);)
 	if ((CLASSTYPE_TEMPLATE_INSTANTIATION (t) ? !CLASSTYPE_EXPLICIT_INSTANTIATION (t)
 	     : !CLASSTYPE_KEY_METHOD (t) && !CLASSTYPE_INTERFACE_KNOWN (t))
-	    && maybe_emit_vtables (t, consteval_vtables))
+	    && maybe_emit_vtables (t, layer_consteval_vtables))
 	  {
 	    again = true;
 	    keyed_classes->unordered_remove (i);
@@ -288,7 +292,6 @@ resident_prepare_functions (void)
       if (again)
 	instantiate_pending_templates (0);
     }
-  gcc_assert (consteval_vtables.is_empty ());
   symtab->process_same_body_aliases ();
   symtab->cpp_implicit_aliases_done = false; /* more can follow */
   FOR_EACH_SYMBOL (node)
@@ -369,6 +372,7 @@ resident_prepare_functions (void)
      ('	      if (node->cpp_implicit_alias)\n		node = node->get_alias_target ();\n\n	      node->call_for_symbol_thunks_and_aliases (clear_decl_external,\n							NULL, true);\n',
       '	      if (node->cpp_implicit_alias)\n		node = node->get_alias_target ();\n\n	      if (resident_active && !DECL_EXTERNAL (decl) && !DECL_EXTERNAL (node->decl) && node->definition)\n		continue; /* done in resident_prepare_functions */\n	      node->call_for_symbol_thunks_and_aliases (clear_decl_external,\n							NULL, true);\n'))
 edit('gcc/cp/decl2.cc',
+     ('  clear_consteval_vfns (consteval_vtables);\n', '  clear_consteval_vfns (consteval_vtables);\n  clear_consteval_vfns (layer_consteval_vtables);\n'),
      ('	  if (consteval_only_p (decl)\n	      || var_finalized_p (decl)\n	      || DECL_REALLY_EXTERN (decl)\n	      /* Don\'t write it out if we haven\'t seen a definition.  */\n	      || DECL_IN_AGGR_P (decl))\n',
       '	  /* var_finalized_p makes an entry in the symbol table, which the debug\n	     information needs.  */\n	  if ((resident_active && debug_info_level == DINFO_LEVEL_NONE\n	       && (DECL_IN_AGGR_P (decl) || DECL_REALLY_EXTERN (decl)))\n	      || consteval_only_p (decl)\n	      || var_finalized_p (decl)\n	      || DECL_REALLY_EXTERN (decl)\n	      /* Don\'t write it out if we haven\'t seen a definition.  */\n	      || DECL_IN_AGGR_P (decl))\n'),
      ('#include "gcc-rich-location.h"\n', '#include "gcc-rich-location.h"\n#include "resident.h"\n'),

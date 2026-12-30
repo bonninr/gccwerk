@@ -75,6 +75,26 @@ extern "C" {
 int get() { return 4; }' > more/b.cc
 (cd more && "$G" -once -fresh -v -o app -- -std=c++20 -I. a.cc b.cc) > log 2>&1; more/app; c=$?
 if [ $c = 7 ] && nm more/gccplus.o/1.o | grep -q ' T get$' && ! grep -q 'internal compiler' log; then echo "ok: blocks and members"; else bad=1; echo "WRONG: blocks and members: $c"; head -c 3000 log; fi
+# Virtual functions that are consteval: the files evaluate them, and their entries in the tables are empty
+mkdir -p imm; cat > imm/v.h <<'H'
+#pragma once
+struct Base { consteval virtual int f() const { return 1; } virtual int g() const { return 2; } };
+struct Derived : Base { consteval int f() const override { return 3; } int g() const override { return 4; } };
+template <class T> struct Of : Base { consteval int f() const override { return sizeof(T); } };
+consteval int ask(const Base &b) { return b.f(); }
+inline Base base; inline Derived derived; inline Of<char[5]> of;
+H
+cat > imm/w.h <<'H'
+#pragma once
+#include "v.h"
+struct Last : Derived { consteval int f() const override { return 6; } };
+inline Last last;
+H
+printf '#include "v.h"\n#include "w.h"\nint other(const Base &);\nint main() { constexpr Derived d; constexpr Last l; constexpr Of<char[5]> o; static_assert(ask(d) == 3 && ask(l) == 6 && ask(o) == 5); return other(derived) + other(last) + of.g() + ask(d); }\n' > imm/a.cc
+printf '#include "v.h"\n#include "w.h"\nint other(const Base &b) { constexpr Last l; return b.g() + ask(l); }\n' > imm/b.cc
+printf '#include "v.h"\nint third() { return base.g(); }\n' > imm/c.cc
+(cd imm && "$G" -once -fresh -v -o app -- -std=c++20 a.cc b.cc c.cc) > log 2>&1; imm/app; c=$?
+if [ $c = 25 ] && ! grep -q 'internal compiler\|[1-9][0-9]* not usable' log imm/gccplus.o/layers.log; then echo "ok: consteval virtual functions"; else bad=1; echo "WRONG: consteval virtual functions: $c"; head -c 3000 log; fi
 # The register costs that the compiler knows from earlier instructions are those that it would find again
 cat > costs.cc <<'H'
 #include <algorithm>
