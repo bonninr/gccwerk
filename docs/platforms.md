@@ -34,7 +34,7 @@ gccwerk runs on Linux with 64-bit processors. On Windows and macOS, use WSL2, a 
 | openSUSE Tumbleweed | `zypper install gcc-c++ make m4 curl xz bzip2 python3 diffutils` |
 | Alpine | `apk add bash g++ make m4 curl xz bzip2 python3 linux-headers coreutils diffutils` |
 
-An installed gccwerk needs only the assembler and the C library of the system: `binutils` and `libc6-dev`, `glibc-devel` or `musl-dev`.
+An installed gccwerk needs only the assembler and the C library of the system: `binutils` and `libc6-dev`, `glibc-devel` or `musl-dev`. Debug information (`-g`) needs binutils 2.35 or newer, which Ubuntu 20.04 and AlmaLinux 8 do not have.
 
 ## Other processors
 

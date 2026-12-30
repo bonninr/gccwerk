@@ -19,7 +19,7 @@ for f in ('resident.cc', 'resident.h', 'resident-memory.cc'):
 edit('gcc/cp/Make-lang.in', ('\tcp/reflect.o cp/rtti.o \\\n', '\tcp/reflect.o cp/resident.o cp/resident-memory.o cp/rtti.o \\\n'))
 edit('gcc/cp/parser.cc',
      ('/* The parser.  */\nstatic cp_parser *cp_parser_new (cp_lexer *);\n',
-      '#include "resident.h"\n\n/* The parser.  */\nstatic cp_parser *cp_parser_new (cp_lexer *);\nstatic cp_lexer *cp_lexer_fill (cp_lexer *);\nstatic void cp_parser_new_bodies (cp_parser *);\n'),
+      '#include "resident.h"\n\nextern int cpp_open_braces;\nextern unsigned cpp_outer_block;\n\n/* The parser.  */\nstatic cp_parser *cp_parser_new (cp_lexer *);\nstatic cp_lexer *cp_lexer_fill (cp_lexer *);\nstatic void cp_parser_new_bodies (cp_parser *);\n'),
      ('  cp_token token;\n\n  /* It\'s possible that parsing the first pragma will load a PCH file,',
       '  cp_token token;\n\n  resident_init ();\n\n  /* It\'s possible that parsing the first pragma will load a PCH file,'),
      ('  cp_token *tok = lexer->buffer->quick_push (token);\n\n  uintptr_t filter = 0;\n  if (modules_p ())\n    filter = module_token_cdtor (parse_in, filter);\n',
@@ -47,6 +47,10 @@ cp_lexer_fill (cp_lexer *lexer)
 ''', '''      if (tok->type == CPP_PRAGMA_EOL)
 	cp_lexer_handle_early_pragma (lexer);
 
+      if (tok->type == CPP_OPEN_BRACE && !cpp_open_braces++)
+	cpp_outer_block++;
+      else if (tok->type == CPP_CLOSE_BRACE && cpp_open_braces)
+	cpp_open_braces--;
       tok = vec_safe_push (lexer->buffer, cp_token ());
       if (resident_at_step)
 	{
@@ -159,6 +163,28 @@ edit('libcpp/files.cc',
      ('bool\n_cpp_stack_include (cpp_reader *pfile,', '''/* Called for each #include, also if the file is not read again.  */
 void (*cpp_included_hook) (const char *from, const char *to);
 
+/* A header can be included inside of extern "C" { } or a namespace, which
+   changes what it declares.  The lexer counts the braces that are open, and the
+   blocks that begin outside of all others.  */
+int cpp_open_braces;
+unsigned cpp_outer_block;
+
+/* FILE is not read again.  That is wrong if the first time was in another block,
+   maybe for another source file.  An error makes the server compile this one
+   without shared headers.  The headers of the system and of GCC say
+   extern "C" themselves.  */
+static void
+check_block (cpp_reader *pfile, _cpp_file *file)
+{
+  const unsigned block = cpp_open_braces > 0 ? cpp_outer_block : 0;
+  if (cpp_included_hook && file->path && file->block != block
+      && !(pfile->buffer && pfile->buffer->sysp)
+      && strncmp (file->path, "/usr/", 5)
+      && !strstr (file->path, "/lib/gcc/") && !strstr (file->path, "/include/c++/"))
+    cpp_error (pfile, CPP_DL_ERROR,
+	       "%s was included before in another block", file->path);
+}
+
 /* Whether FILE was read before under another path and has nothing new.  An
    editor can have replaced it since: it is another inode then, with other text,
    but the server decides when a layer reads it again.  */
@@ -193,7 +219,9 @@ known_by_other_path (cpp_reader *pfile, _cpp_file *file, bool import)
 bool\n_cpp_stack_include (cpp_reader *pfile,'''),
      ('  if (type == IT_DEFAULT && file == NULL)\n    return false;\n',
       '  if (type == IT_DEFAULT && file == NULL)\n    return false;\n  if (cpp_included_hook && file && file->path && pfile->buffer && pfile->buffer->file)\n    cpp_included_hook (pfile->buffer->file->path, file->path);\n'
-      '  if (cpp_included_hook && file && type != IT_CMDLINE && known_by_other_path (pfile, file, type == IT_IMPORT))\n    return false;\n'),
+      '  if (cpp_included_hook && file && type != IT_CMDLINE && known_by_other_path (pfile, file, type == IT_IMPORT))\n    {\n      check_block (pfile, file);\n      return false;\n    }\n'),
+     ('  if (is_known_idempotent_file (pfile, file, type == IT_IMPORT))\n    return false;\n\n  /* Check C++ module include translation.  */\n', '  if (is_known_idempotent_file (pfile, file, type == IT_IMPORT))\n    {\n      check_block (pfile, file);\n      return false;\n    }\n  if (!file->stack_count)\n    file->block = cpp_open_braces > 0 ? cpp_outer_block : 0;\n\n  /* Check C++ module include translation.  */\n'),
+     ('struct _cpp_file\n{\n', 'struct _cpp_file\n{\n  /* The block around the first #include, 0 if none.  */\n  unsigned block;\n\n'),
      ('  if (IS_ABSOLUTE_PATH (fname) || *fname == \'\\0\')\n    return &pfile->no_search_path;\n\n  /* pfile->buffer is NULL when',
       '  if (IS_ABSOLUTE_PATH (fname) || *fname == \'\\0\'\n      || (cpp_included_hook && type == IT_CMDLINE))\n    return &pfile->no_search_path;\n\n  /* pfile->buffer is NULL when'))
 edit('gcc/cp/name-lookup.cc',
@@ -220,10 +248,27 @@ edit('gcc/cp/decl2.cc',
    is.  */
 
 extern void symtab_sleep (void);
+extern bool (*symtab_stays_awake) (tree);
+
+static tree
+find_ptrmem_r (tree *tp, int *, void *)
+{
+  return TREE_CODE (*tp) == PTRMEM_CST ? *tp : NULL_TREE;
+}
+
+/* lower_var_init has to find it.  */
+
+static bool
+has_ptrmem (tree decl)
+{
+  return DECL_INITIAL (decl)
+	 && cp_walk_tree_without_duplicates (&DECL_INITIAL (decl), find_ptrmem_r, NULL);
+}
 
 void
 resident_prepare_functions (void)
 {
+  symtab_stays_awake = has_ptrmem;
   symtab_node *node;
   /* The virtual tables that no key method decides about, which instantiates the functions in them.  */
   at_eof = 1;
@@ -516,6 +561,9 @@ fall_asleep (symtab_node *node)
     symtab->cgraph_count--;
 }
 
+/* Whether the front end still has work for a variable at the end of the file.  */
+bool (*symtab_stays_awake) (tree);
+
 void
 symtab_sleep (void)
 {
@@ -531,6 +579,7 @@ symtab_sleep (void)
       if (varpool_node *v = dyn_cast <varpool_node *> (node))
 	{
 	  if ((!v->definition || (DECL_COMDAT (v->decl) && !v->needed_p ()))
+	      && !(symtab_stays_awake && symtab_stays_awake (v->decl))
 	      && !v->alias && !v->analyzed && !v->aux
 	      && !v->ref_by_asm && !v->force_output && !v->num_references ()
 	      && !v->referred_to_p () && !v->same_comdat_group

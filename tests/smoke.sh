@@ -50,13 +50,31 @@ same() { # name, flags
   for f in a b; do "$P" -std=c++20 -pthread "$@" -c $f.cc -o plain.o && cmp plain.o same.o/$k.o >> log 2>&1 || c=9; k=$((k+1)); done
   if [ $c = 0 ]; then echo "ok: identical, $n"; else bad=1; echo "WRONG: identical, $n"; head -c 3000 log; fi
 }
-for level in "-O0 -g" -O2; do
+debug="-O0 -g"; as --gdwarf-5 -o plain.o /dev/null 2> /dev/null || debug=-O0 # binutils before 2.35
+for level in "$debug" -O2; do
   same "build $level" $level
   for n in 1 2 3; do echo "int added_${level//[^0-9]/}_$n() { return $n; }" >> b.cc; same "edit $n $level" $level; done
   grep -q '[1-9][0-9]* compilers wait' log || { bad=1; echo "WRONG: no compiler waits"; cat log; }
   sed -i 's/T r{};/T r{}; r += T{};/' h.h; same "header edit $level" $level
   "$G" -stop -objdir same.o -- a.cc > /dev/null 2>&1; rm -rf same.o
 done
+# A pointer to a member in a header, and a header inside of extern "C"
+mkdir more; echo '#pragma once
+struct M { int v; };
+inline constexpr auto member = &M::v;' > more/m.h; echo '#pragma once
+int get();' > more/c.h
+echo '#include "m.h"
+extern "C" {
+#include "c.h"
+}
+auto pointer = &member; int main() { M m{3}; return get() + m.**pointer; }' > more/a.cc
+echo '#include "m.h"
+extern "C" {
+#include "c.h"
+}
+int get() { return 4; }' > more/b.cc
+(cd more && "$G" -once -fresh -v -o app -- -std=c++20 -I. a.cc b.cc) > log 2>&1; more/app; c=$?
+if [ $c = 7 ] && nm more/gccplus.o/1.o | grep -q ' T get$' && ! grep -q 'internal compiler' log; then echo "ok: blocks and members"; else bad=1; echo "WRONG: blocks and members: $c"; head -c 3000 log; fi
 # A file that includes itself: the text below its includes counts above them too
 cat > s.cc <<'H'
 #ifndef INSIDE

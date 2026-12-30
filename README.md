@@ -13,7 +13,7 @@
 
 > **For optimized Clang, go to [Clangwerk](https://github.com/bonninr/clangwerk).** This repository is the version for GCC.
 
-gccwerk is a fork of GCC for the edit and test cycle. It applies the ideas of Clangwerk to GCC and builds RocksDB, a project of 337 files, **5 times faster** than standard GCC in debug mode. After you edit a function in one of its largest files, the new program is ready in **0.4 to 0.6 s**, **20 to 30 times faster** than with GCC.
+gccwerk is a fork of GCC for the edit and test cycle. It applies the ideas of Clangwerk to GCC and builds RocksDB, a project of 337 files, **9.7 times faster** than standard GCC in debug mode on 8 threads. After you edit a function in one of its largest files, the new program is ready in **0.2 to 0.3 s**, **35 to 50 times faster** than with GCC.
 
 It consists of a patch to the C++ front end of GCC 16.2, a server that keeps parsed headers in memory between builds, and the [mold](https://github.com/rui314/mold) linker. You call it like a compiler, with your flags and all your source files. The program is called `gccplus`.
 
@@ -23,25 +23,25 @@ gccwerk keeps the GCC front end, code generator and standard library. The progra
 
 The times run from the command to the linked program, with `-O0` on 8 threads.
 
-| | GCC 16.2 | FTLC 0.5.3 | gccwerk |
+| | GCC 16.2 | FTLC 0.5.5 | gccwerk |
 |---|---:|---:|---:|
-| RocksDB, function edit in `db_impl.cc` | 13.5 s | – | **0.43 s** |
-| RocksDB, function edit in `version_set.cc` | 11.8 s | – | **0.60 s** |
-| RocksDB, full build | 336 s | – | **34.7 s** |
-| Jolt Physics, function edit | 2.83 s | 4.24 s | **0.20 s** |
-| Jolt Physics, header that few files use | 4.57 s | 4.23 s | **0.19 s** |
-| Jolt Physics, header that all files use | 82.8 s | **4.14 s** | 7.34 s |
-| Jolt Physics, full build | 81.0 s | **4.24 s** | 13.3 s |
-| Bullet, function edit | 0.99 s | 0.60 s | **0.10 s** |
-| Bullet, header that few files use | 1.22 s | 0.62 s | **0.09 s** |
-| Bullet, header that all files use | 12.9 s | 0.61 s | **0.08 s** |
-| Bullet, full build | 14.9 s | **0.53 s** | 3.48 s |
+| RocksDB, function edit in `db_impl.cc` | 11.4 s | – | **0.22 s** |
+| RocksDB, function edit in `version_set.cc` | 10.5 s | – | **0.30 s** |
+| RocksDB, full build | 271 s | – | **27.9 s** |
+| Jolt Physics, function edit | 2.61 s | 4.44 s | **0.12 s** |
+| Jolt Physics, header that few files use | 4.41 s | 4.44 s | **0.12 s** |
+| Jolt Physics, header that all files use | 103 s | **4.46 s** | 6.97 s |
+| Jolt Physics, full build | 103 s | **4.44 s** | 12.4 s |
+| Bullet, function edit | 0.81 s | 0.96 s | **0.09 s** |
+| Bullet, header that few files use | 1.28 s | 0.96 s | **0.08 s** |
+| Bullet, header that all files use | 16.5 s | 0.96 s | **0.08 s** |
+| Bullet, full build | 17.5 s | **0.96 s** | 4.03 s |
 
-A dash means that the program did not build. Each edit changes the body of one function. The edited function of Jolt Physics that all files can use has forced inlining, so the 90 files with a copy of it compile again. [RESULTS.md](RESULTS.md) has the conditions and the times on a second machine.
+A dash means that the program did not build. Each edit changes the body of one function. The edited function of Jolt Physics that all files can use has forced inlining, so the 90 files with a copy of it compile again. [RESULTS.md](RESULTS.md) has the conditions and the times on other machines.
 
 ## Quick start
 
-These commands are for Ubuntu 24.04. The build takes about 2.5 hours of processor time, or 80 minutes with `--quick`, and the [platform guide](docs/platforms.md) covers other systems.
+These commands are for Ubuntu 24.04. The build takes about 2.5 hours of processor time, or one hour with `--quick`, and the [platform guide](docs/platforms.md) covers other systems.
 
 ```sh
 sudo apt install g++ make m4 curl xz-utils bzip2 python3

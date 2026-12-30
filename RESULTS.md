@@ -1,10 +1,31 @@
 # Measurements
 
-All times are in seconds, from the command to the linked program, with `-O0`. The edits change the body of one function (`bench/17-projects.py` for Jolt Physics and Bullet, `bench/07-edits.sh` for RocksDB). After an edit, GCC compiles the files that include the edited one, as Make would. The three compilers took turns. Each time is the middle of three runs, except for the full builds with GCC and the edits of RocksDB, which are single runs. A dash means that the program did not build or that there is no measurement.
+All times are in seconds, from the command to the linked program, with `-O0`. The edits change the body of one function (`bench/17-projects.py` for Jolt Physics and Bullet, `bench/07-edits.sh` for RocksDB). After an edit, GCC compiles the files that include the edited one, as Make would. The three compilers took turns. Each time is the middle of three runs, except for the full builds with GCC and, in WSL2, the edits of RocksDB, which are single runs. A dash means that the program did not build or that there is no measurement.
 
 The programs of all compilers gave the same output. For Jolt Physics that is its own test program with 85,957 assertions.
 
 ## 8 threads
+
+Intel Core i7-7700, 32 GB of memory, Ubuntu 24.04, with nothing else running. The times of gccwerk are from the compiler with a profile, as `build.sh` makes it, at commit f7431f7. All edits are the middle of three runs, also those of RocksDB. After an edit of RocksDB, GCC compiles the file and links.
+
+| | GCC 16.2 | FTLC 0.5.5 | gccwerk |
+|---|---:|---:|---:|
+| RocksDB 10.10.1, full build | 271 | – | **27.9** |
+| RocksDB, function edit in `coding.cc` | 0.87 | – | **0.20** |
+| RocksDB, function edit in `memtable.cc` | 4.83 | – | **0.22** |
+| RocksDB, function edit in `version_set.cc` | 10.5 | – | **0.30** |
+| RocksDB, function edit in `db_impl.cc` | 11.4 | – | **0.22** |
+| RocksDB, new function in `version_set.cc` | – | – | **1.43** |
+| Jolt Physics, full build | 103 | **4.44** | 12.4 |
+| Jolt Physics, function edit | 2.61 | 4.44 | **0.12** |
+| Jolt Physics, header that few files use | 4.41 | 4.44 | **0.12** |
+| Jolt Physics, header that all files use | 103 | **4.46** | 6.97 |
+| Bullet, full build | 17.5 | **0.96** | 4.03 |
+| Bullet, function edit | 0.81 | 0.96 | **0.09** |
+| Bullet, header that few files use | 1.28 | 0.96 | **0.08** |
+| Bullet, header that all files use | 16.5 | 0.96 | **0.08** |
+
+## 8 threads in WSL2
 
 Intel Core i7-9700, 8 GB of memory, Ubuntu 24.04 in WSL2. GCC, FTLC and the edits of RocksDB were measured with an earlier version of gccwerk. The other times are from the compiler with a profile, as `build.sh` makes it.
 

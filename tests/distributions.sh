@@ -18,9 +18,9 @@ esac
 cat > "$dir/run.sh" <<'R'
 set -e
 if command -v apt-get; then export DEBIAN_FRONTEND=noninteractive; apt-get update -qq; apt-get install -y -qq binutils libc6-dev
-elif command -v dnf; then dnf install -y -q binutils glibc-devel findutils
-elif command -v zypper; then zypper -nq install binutils glibc-devel
-elif command -v pacman; then pacman -Sy --noconfirm --needed binutils glibc linux-api-headers
+elif command -v dnf; then dnf install -y -q binutils glibc-devel findutils diffutils
+elif command -v zypper; then zypper -nq install binutils glibc-devel diffutils
+elif command -v pacman; then pacman -Sy --noconfirm --needed binutils diffutils glibc linux-api-headers
 else apk add -q bash binutils musl-dev coreutils; fi > /tmp/log 2>&1 || { tail /tmp/log; exit 1; }
 exec bash /t/smoke.sh /t/p/bin/gccplus
 R
