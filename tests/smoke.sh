@@ -75,6 +75,26 @@ extern "C" {
 int get() { return 4; }' > more/b.cc
 (cd more && "$G" -once -fresh -v -o app -- -std=c++20 -I. a.cc b.cc) > log 2>&1; more/app; c=$?
 if [ $c = 7 ] && nm more/gccplus.o/1.o | grep -q ' T get$' && ! grep -q 'internal compiler' log; then echo "ok: blocks and members"; else bad=1; echo "WRONG: blocks and members: $c"; head -c 3000 log; fi
+# The register costs that the compiler knows from earlier instructions are those that it would find again
+cat > costs.cc <<'H'
+#include <algorithm>
+#include <complex>
+#include <iostream>
+#include <map>
+#include <regex>
+#include <string>
+#include <vector>
+struct V { float x[4]; V operator+(const V &o) const { V r; for (int i = 0; i < 4; ++i) r.x[i] = x[i] + o.x[i]; return r; } };
+static long long mix(char a, short b, unsigned c, long long d, float e, double f) { return a * b + c / 3 - (d << 5) % 77 + (long long)(e * f); }
+int main() {
+  std::map<std::string, std::vector<double>> m; for (int i = 0; i < 9; ++i) m[std::to_string(i % 3)].push_back(i / 2.0);
+  std::complex<double> z(1, 2); z *= z; V v{{1, 2, 3, 4}}; v = v + v; long double l = 2; l *= 3;
+  std::cout << m["1"].size() << std::regex_match("ab12", std::regex("[a-z]+[0-9]+")) << z.imag() << v.x[3] << (int)l << mix(1, 2, 9, 4, 2, 3) % 10 << "\n";
+}
+H
+GCCPLUS_CHECK_COSTS=1 "$G" -once -fresh -v -objdir costs.o -o costs -- -std=c++20 costs.cc > log 2>&1; c=$?
+"$P" -std=c++20 costs.cc -o costs-plain && LD_LIBRARY_PATH=$(dirname "$("$P" -print-file-name=libstdc++.so.6)") ./costs-plain > expected
+if [ $c = 0 ] && ./costs | cmp - expected && ! grep -q 'internal compiler\|differ from' log; then echo "ok: known register costs"; else bad=1; echo "WRONG: known register costs: $c"; head -c 3000 log; fi
 # A file that includes itself: the text below its includes counts above them too
 cat > s.cc <<'H'
 #ifndef INSIDE

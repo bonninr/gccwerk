@@ -1028,3 +1028,231 @@ edit('gcc/cp/parser.cc',
 edit('gcc/toplev.cc',
      ('  if (compiled_hook)\n    compiled_hook ();\n', '  if (compiled_hook)\n    compiled_hook ();\n  if (written_hook)\n    written_hook ();\n'),
      ('void (*compiled_hook) (void);\n\nstatic void\nfinalize ()', 'void (*compiled_hook) (void);\n/* The same, without any other effect on the code.  */\nvoid (*written_hook) (void);\n\nstatic void\nfinalize ()'))
+# Unoptimized code has few kinds of instructions, so the register costs of most are known from an earlier one.
+edit('gcc/ira-costs.cc',
+     ('''  int hard_regno_index[FIRST_PSEUDO_REGISTER];
+};
+''', '''  int hard_regno_index[FIRST_PSEUDO_REGISTER];
+  /* A hash of the classes.  */
+  uint64_t number;
+};
+'''),
+     ('''complete_cost_classes (cost_classes_t classes_ptr)
+{
+''', '''complete_cost_classes (cost_classes_t classes_ptr)
+{
+  classes_ptr->number = classes_ptr->num;
+  for (int i = 0; i < classes_ptr->num; i++)
+    classes_ptr->number = (classes_ptr->number + classes_ptr->classes[i] + 1) * 0x9e3779b97f4a7c15ull;
+'''),
+     ('#include "ira-int.h"\n', '#include "ira-int.h"\n#include "diagnostic-core.h"\n'),
+     ('''	a = ira_curr_regno_allocno_map [REGNO (op)];
+	if (! ALLOCNO_BAD_SPILL_P (a) && insn_allows_mem[i] == 0)
+''', '''	a = ira_curr_regno_allocno_map [REGNO (op)];
+	if (insn_allows_mem[i] == 0)
+	  no_mem_operands |= 1 << i;
+	if (! ALLOCNO_BAD_SPILL_P (a) && insn_allows_mem[i] == 0)
+'''),
+     ('''static int frequency;
+''', '''static int frequency;
+
+/* The operands of the current insn that allow no memory in some call of record_reg_classes.  */
+static unsigned no_mem_operands;
+'''),
+     ('''  /* Check for commutative in a separate loop so everything will have
+     been initialized.  We must do this even if one operand is a
+     constant--see addsi3 in m68k.md.  */
+''', '''  known_costs *known = NULL;
+  if (!optimize && !pref && !ira_dump_file && find_known_costs (insn, modes, &known))
+    return;
+  no_mem_operands = 0;
+
+  /* Check for commutative in a separate loop so everything will have
+     been initialized.  We must do this even if one operand is a
+     constant--see addsi3 in m68k.md.  */
+'''),
+     ('''  record_reg_classes (recog_data.n_alternatives, recog_data.n_operands,
+		      recog_data.operand, modes,
+		      constraints, insn, pref);
+}
+''', '''  record_reg_classes (recog_data.n_alternatives, recog_data.n_operands,
+		      recog_data.operand, modes,
+		      constraints, insn, pref);
+  if (known)
+    keep_known_costs (known);
+}
+'''),
+     ('''/* Wrapper around REGNO_OK_FOR_INDEX_P, to allow pseudo registers.  */
+''', '''/* What record_reg_classes found for an insn without optimization, where nothing but the operands counts.  With
+   GCCPLUS_CHECK_COSTS, all are found again, and a difference is an error.  */
+struct known_costs
+{
+  struct
+  {
+    int code, frequency, speed, operands;
+    struct { int kind, mode, own_mode, same, detail; HOST_WIDE_INT value; } op[4];
+  } key;
+  unsigned no_mem;
+  bool hit;
+  int *costs;
+};
+static known_costs all_known_costs[2048];
+static tree known_costs_target;
+
+static int
+known_costs_classes (int i)
+{
+  rtx op = recog_data.operand[i];
+  return REG_P (op) && REGNO (op) >= FIRST_PSEUDO_REGISTER ? regno_cost_classes[REGNO (op)]->num : -1;
+}
+
+/* A number for the form of an address: all pseudos count as one, and all offsets.  */
+static bool
+address_shape (rtx x, uint64_t *shape)
+{
+  auto add = [&] (uint64_t v) { *shape = (*shape ^ (v + 1)) * 0x9e3779b97f4a7c15ull; *shape ^= *shape >> 29; };
+  add (GET_CODE (x));
+  add (GET_MODE (x));
+  switch (GET_CODE (x))
+    {
+    case REG:
+      add (MIN (REGNO (x), FIRST_PSEUDO_REGISTER));
+      return true;
+    case CONST_INT:
+      return IN_RANGE (INTVAL (x), -1000000, 1000000);
+    case SYMBOL_REF:
+      add (SYMBOL_REF_FLAGS (x));
+      return true;
+    case CONST:
+      return address_shape (XEXP (x, 0), shape);
+    case MULT:
+    case ASHIFT:
+      if (!CONST_INT_P (XEXP (x, 1)))
+	return false;
+      add (INTVAL (XEXP (x, 1)));
+      return address_shape (XEXP (x, 0), shape);
+    case PLUS:
+      return address_shape (XEXP (x, 0), shape) && address_shape (XEXP (x, 1), shape);
+    default:
+      return false;
+    }
+}
+
+/* Whether the costs of INSN are known, or not of interest because no operand is a pseudo.  Otherwise *PLACE is where
+   to keep them, or null.  */
+static bool
+find_known_costs (rtx_insn *insn, machine_mode *modes, known_costs **place)
+{
+  static const bool check = getenv ("GCCPLUS_CHECK_COSTS");
+  const int n = recog_data.n_operands;
+  bool any = false;
+  for (int i = 0; i < n; i++)
+    any |= known_costs_classes (i) >= 0;
+  if (!any)
+    {
+      for (int i = 0; i < n; i++)
+	if (modes[i] != VOIDmode && have_regs_of_mode[modes[i]])
+	  ira_init_register_move_cost_if_necessary (modes[i]);
+      return true;
+    }
+  if (n > 4 || INSN_CODE (insn) < 0)
+    return false;
+
+  decltype (known_costs::key) key;
+  memset (&key, 0, sizeof key);
+  key.code = INSN_CODE (insn);
+  key.frequency = frequency;
+  key.speed = optimize_bb_for_speed_p (BLOCK_FOR_INSN (insn)) * 2 + allocno_p;
+  key.operands = n;
+  for (int i = 0; i < n; i++)
+    {
+      auto &k = key.op[i];
+      rtx op = recog_data.operand[i];
+      k.mode = modes[i];
+      k.own_mode = GET_MODE (op);
+      k.same = i;
+      for (int j = 0; j < i; j++)
+	if (rtx_equal_p (recog_data.operand[j], op))
+	  {
+	    k.same = j;
+	    break;
+	  }
+      if (REG_P (op) && REGNO (op) >= FIRST_PSEUDO_REGISTER)
+	{
+	  k.kind = 1;
+	  k.detail = find_reg_note (insn, REG_DEAD, op) != NULL_RTX;
+	  k.value = regno_cost_classes[REGNO (op)]->number;
+	}
+      else if (REG_P (op))
+	k.kind = 2, k.value = REGNO (op);
+      else if (CONST_INT_P (op))
+	k.kind = 3, k.value = INTVAL (op);
+      else if (MEM_P (op) && MEM_ADDR_SPACE (op) == ADDR_SPACE_GENERIC)
+	{
+	  uint64_t shape = 0;
+	  if (!address_shape (XEXP (op, 0), &shape))
+	    return false;
+	  k.kind = 4;
+	  k.detail = MEM_ALIGN (op) * 2 + MEM_VOLATILE_P (op);
+	  k.value = shape;
+	}
+      else
+	return false;
+    }
+
+  /* Other options for a function can change all costs.  */
+  if (tree target = DECL_FUNCTION_SPECIFIC_TARGET (current_function_decl); target != known_costs_target)
+    {
+      known_costs_target = target;
+      for (known_costs &k : all_known_costs)
+	k.key.operands = 0;
+    }
+  known_costs *k = &all_known_costs[iterative_hash (&key, sizeof key, 0) % ARRAY_SIZE (all_known_costs)];
+  if (memcmp (&k->key, &key, sizeof key))
+    {
+      k->key = key;
+      k->hit = false;
+      *place = k;
+      return false;
+    }
+  if (check)
+    {
+      k->hit = true;
+      *place = k;
+      return false;
+    }
+  const int *from = k->costs;
+  for (int i = 0; i < n; i++)
+    if (int classes = known_costs_classes (i); classes >= 0)
+      {
+	op_costs[i]->mem_cost = *from++;
+	memcpy (op_costs[i]->cost, from, classes * sizeof (int));
+	from += classes;
+	if (allocno_p && (k->no_mem >> i & 1))
+	  ALLOCNO_BAD_SPILL_P (ira_curr_regno_allocno_map[REGNO (recog_data.operand[i])]) = true;
+      }
+  return true;
+}
+
+/* Keep the costs that record_reg_classes found.  With a check, compare them when they were known.  */
+static void
+keep_known_costs (known_costs *k)
+{
+  auto_vec<int, 128> all;
+  for (int i = 0; i < k->key.operands; i++)
+    if (int classes = known_costs_classes (i); classes >= 0)
+      {
+	all.safe_push (op_costs[i]->mem_cost);
+	for (int c = 0; c < classes; c++)
+	  all.safe_push (op_costs[i]->cost[c]);
+      }
+  const size_t size = all.length () * sizeof (int);
+  if (k->hit && (memcmp (k->costs, all.address (), size) || (allocno_p && k->no_mem != no_mem_operands)))
+    internal_error ("the costs of insn code %d differ from the known ones", k->key.code);
+  k->costs = XRESIZEVEC (int, k->costs, all.length ());
+  memcpy (k->costs, all.address (), size);
+  k->no_mem = no_mem_operands;
+}
+
+/* Wrapper around REGNO_OK_FOR_INDEX_P, to allow pseudo registers.  */
+'''))
