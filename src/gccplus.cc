@@ -19,6 +19,7 @@
 #include <cstring>
 #include <deque>
 #include <elf.h>
+#include <linux/futex.h>
 #include <fcntl.h>
 #include <filesystem>
 #include <map>
@@ -35,6 +36,7 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <thread>
@@ -169,6 +171,7 @@ struct File {
   int layer = 0;               // where it started the first time, see layer_of
   uint64_t includes = 0;       // its first #include lines
   bool plain = false;          // compiles without the shared headers
+  bool alone = false;          // so too, but in a compiler that is in memory
   bool built = false;
   uint64_t headers = 0;        // the part of the key for what it includes
   bool base = false;           // the object from before the first edit is in N.base.o, for functions from headers
@@ -220,6 +223,9 @@ static struct {
   int fds[max_layers][2];
   pid_t root = 0;
   int claims_fd = -1;
+  int reached_fd = -1;       // see live
+  uint32_t *answers = nullptr;
+  uint64_t *reached = nullptr;
   uint64_t *claims = nullptr;
   size_t slots = 0;
   string say; // for the client
@@ -228,6 +234,7 @@ static struct {
 } g;
 static void start_early(int layer);
 static int early_event();
+static constexpr size_t live_files = 1 << 16, live_slots = 1 << 20; // of the table for what the program reaches
 
 static void stamp(const char *what) {
   static const bool on = getenv("GCCPLUS_TIMES");
@@ -487,7 +494,7 @@ static void drop_layers(size_t from) {
     const pid_t p = k ? g.layers[k].pid : g.root;
     if (p && !kill(p, SIGKILL)) {
       if (k == 0) waitpid(p, nullptr, 0);
-      else for (string m; hear(k - 1, m, 5000) && m != "X " + std::to_string(p);) if (m[0] == 'D') g.finished.push_back(m);
+      else for (string m; hear(k - 1, m, 5000) && m != "X " + std::to_string(p);) if (m[0] == 'D' || m[0] == 'G') g.finished.push_back(m);
     }
     if (k == 0) g.root = 0;
     for (string m; hear(k, m, 0);) {}
@@ -523,7 +530,7 @@ static int layer_ready(int k, vector<size_t> *without = nullptr) {
     if (waitpid(g.root, nullptr, WNOHANG) == g.root) { g.root = 0; return -1; }
     for (int j = 0; j < k; ++j) {
       if (!all[j].revents || !hear(j, m, 0)) continue;
-      if (m[0] == 'D') { g.finished.push_back(m); continue; }
+      if (m[0] == 'D' || m[0] == 'G') { g.finished.push_back(m); continue; }
       if (j != k - 1 || m[0] != 'X') continue;
       // It can also be an assembler whose compiler was stopped. What the layer said before counts first.
       for (pollfd p{g.fds[k][0], POLLIN, 0}; poll(&p, 1, 0) > 0;)
@@ -562,6 +569,7 @@ static bool start_root() {
     if (!assembler.empty()) setenv("GCCPLUS_AS", assembler.c_str(), 1);
     for (int k = 0; k < max_layers; ++k) dup2(g.fds[k][1], first_fd + k);
     fcntl(g.claims_fd, F_SETFD, 0);
+    if (g.answers) fcntl(g.reached_fd, F_SETFD, 0), setenv("GCCPLUS_REACHED", format("%d %zu %zu", g.reached_fd, live_files, live_slots).c_str(), 1);
     setenv("GCCPLUS_FD", std::to_string(first_fd).c_str(), 1);
     setenv("GCCPLUS_CLAIMS", format("%d %zu", g.claims_fd, g.slots).c_str(), 1);
     int log = open((g.objdir + "/layers.log").c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0644);
@@ -990,10 +998,256 @@ static bool finish_part(size_t i, string &log) {
 }
 
 // Files that compile. The first build starts with them while the layers still load.
+static uint64_t owners_mark() {
+  uint64_t h = hash("owners 1");
+  for (auto &a : g.flags) h = hash(a, h);
+  for (auto &f : g.files) h = hash(f.path, h);
+  return h;
+}
+static bool link_command(string &log) {
+  if (g.link.empty()) {
+    vector<string> cmd = {g.gcc};
+    cmd.insert(cmd.end(), g.flags.begin(), g.flags.end());
+    for (const char *a : {"-###", "-fuse-ld=mold", "-o", "GCCPLUS_OUT", "GCCPLUS_OBJECTS.o"}) cmd.push_back(a);
+    cmd.insert(cmd.end(), g.libs.begin(), g.libs.end());
+    vector<string> found = command_with(cmd, "collect2");
+    if (found.empty()) { log = "gccplus: g++ names no linker\n"; return false; }
+    found[0] = g.mold;
+    if (!g.libraries.empty()) found.insert(found.begin() + 1, {"-rpath", g.libraries});
+    for (size_t i = 0; i < found.size(); ++i) {
+      if (found[i] == "-plugin") { ++i; continue; }
+      if (found[i].starts_with("-plugin-opt") || found[i] == "-fuse-ld=mold") continue;
+      g.link.push_back(found[i]);
+    }
+  }
+  return true;
+}
+
+// What the program reaches from its start on. Before the optimizations each compiler writes what the functions and
+// variables of its file use, and leaves out what nothing reaches. The first build waits until all files are known. Later
+// ones start from the names of before, and compile a file again when an edit reaches something that it left out.
+namespace live {
+struct Graph {
+  vector<uint64_t> names;       // of the definitions, then of what else they use; 0 for a local one
+  vector<uint32_t> first, uses; // uses of definition d: uses[first[d]] to uses[first[d + 1] - 1]
+  vector<uint32_t> roots;
+  string kinds;                 // 0 local, 1 one for the program, 2 in each file that uses it, 3 in this one for all
+  vector<char> seen;
+  size_t work = 0;              // a guess for the time to compile what is reached
+  bool answered = false;
+};
+struct Place { uint32_t file, node, next; };
+static vector<std::unique_ptr<Graph>> graphs; // by file
+static vector<Place> places(1);               // the public definitions
+static std::unordered_map<uint64_t, uint32_t> where;
+static std::unordered_set<uint64_t> roots, in_libraries, wanted_by_libraries;
+static vector<std::pair<uint32_t, uint32_t>> todo;
+static std::set<size_t> again; // left out something that is reached now
+static size_t count = 0;
+static bool known = false;     // the names of an earlier build are there
+static constexpr size_t most_files = live_files, slots = live_slots;
+
+static uint64_t key(string_view s) { // as in resident.cc
+  uint64_t h = 0xcbf29ce484222325;
+  for (unsigned char c : s) h = (h ^ c) * 0x100000001b3;
+  h ^= h >> 32;
+  return (h * 0x9e3779b97f4a7c15) | 1;
+}
+static bool possible() {
+  if (!g.optimised || g.identical || g.exact || getenv("GCCPLUS_KEEP_UNUSED")) return false;
+  static const vector<string_view> harmless = {"-Wl,-rpath", "-Wl,--as-needed", "-Wl,--no-as-needed", "-Wl,-O", "-Wl,--gc-sections", "-Wl,--build-id", "-Wl,--start-group", "-Wl,--end-group",
+                                               "-Wl,-z", "-Wl,-s", "-Wl,--strip", "-Wl,-Bstatic", "-Wl,-Bdynamic", "-Wl,--hash-style", "-Wl,-L", "-Wl,-l", "-Wl,--threads", "-Wl,-Map", "-Wl,--no-undefined"};
+  for (auto *all : {&g.flags, &g.libs})
+    for (string_view a : *all) {
+      if (a == "-shared" || a == "-r" || a == "-rdynamic" || a == "-c" || a == "-S" || a == "-E" || a == "--coverage" || a == "-Xlinker" || a == "-pg") return false;
+      for (string_view p : {"-flto", "-fprofile", "-ftest-coverage", "-fkeep", "-fplugin", "-u", "-T", "-specs", "-fwhole", "-fopenmp-target", "-foffload"}) if (a.starts_with(p)) return false;
+      if (a.starts_with("-Wl,") && std::none_of(harmless.begin(), harmless.end(), [&](auto h) { return a.starts_with(h); })) return false;
+      if (a.starts_with("-Wl,") && (a.find("dynamic-list") != a.npos || a.find("export") != a.npos || a.find("version-script") != a.npos)) return false;
+    }
+  return true;
+}
+static void prepare() {
+  g.reached_fd = memfd_create("reached", MFD_CLOEXEC);
+  if (ftruncate(g.reached_fd, most_files * 4 + slots * 8)) perror("gccplus"), exit(1);
+  g.answers = static_cast<uint32_t *>(mmap(nullptr, most_files * 4 + slots * 8, PROT_READ | PROT_WRITE, MAP_SHARED, g.reached_fd, 0));
+  g.reached = reinterpret_cast<uint64_t *>(g.answers + most_files);
+}
+static bool on() { return g.answers && g.files.size() < most_files; }
+static bool has(uint64_t h) {
+  for (size_t i = h & (slots - 1);; i = (i + 1) & (slots - 1))
+    if (g.reached[i] == h) return true;
+    else if (!g.reached[i]) return false;
+}
+static void visit(uint32_t file, uint32_t node) {
+  Graph &x = *graphs[file];
+  if (node < x.seen.size() && !std::exchange(x.seen[node], true)) todo.push_back({file, node});
+}
+static void reach(uint64_t h) {
+  if (!h || has(h) || count > slots / 4 * 3) return;
+  size_t i = h & (slots - 1);
+  while (g.reached[i]) i = (i + 1) & (slots - 1);
+  __atomic_store_n(&g.reached[i], h, __ATOMIC_RELEASE), ++count;
+  auto w = where.find(h);
+  if (w == where.end()) return;
+  for (uint32_t p = w->second; p; p = places[p].next) {
+    if (!graphs[places[p].file]) continue;
+    Graph &x = *graphs[places[p].file];
+    if (x.answered && x.kinds[places[p].node] != 2) again.insert(places[p].file);
+    visit(places[p].file, places[p].node);
+  }
+}
+static void walk() {
+  while (!todo.empty()) {
+    auto [file, node] = todo.back();
+    todo.pop_back();
+    Graph &x = *graphs[file];
+    if (x.kinds[node]) reach(x.names[node]);
+    x.work += 4 + x.first[node + 1] - x.first[node];
+    for (uint32_t u = x.first[node]; u < x.first[node + 1]; ++u) visit(file, x.uses[u]), reach(x.names[x.uses[u]]);
+  }
+}
+static void root(uint64_t h) {
+  if (roots.insert(h).second && known) reach(h), walk();
+}
+static void start_at(size_t i) {
+  Graph &x = *graphs[i];
+  for (uint32_t r : x.roots) visit(i, r);
+  for (uint32_t d = 0; d < x.kinds.size(); ++d)
+    if (x.kinds[d] && (has(x.names[d]) || (x.kinds[d] == 1 ? in_libraries : wanted_by_libraries).count(x.names[d]))) visit(i, d);
+  walk();
+}
+// The names that an object or a library has, and those that it lacks.
+static void names_of(const string &file, string_view o, bool all) {
+  if (o.size() < sizeof(Elf64_Ehdr) || o.substr(0, 4) != ELFMAG) return;
+  auto *e = reinterpret_cast<const Elf64_Ehdr *>(o.data());
+  if (e->e_shoff + e->e_shnum * sizeof(Elf64_Shdr) > o.size()) return;
+  auto *s = reinterpret_cast<const Elf64_Shdr *>(o.data() + e->e_shoff);
+  for (int i = 0; i < e->e_shnum; ++i) {
+    if (s[i].sh_type != (e->e_type == ET_DYN ? SHT_DYNSYM : SHT_SYMTAB)) continue;
+    for (size_t k = 0; k < s[i].sh_size / sizeof(Elf64_Sym); ++k) {
+      Elf64_Sym y;
+      memcpy(&y, o.data() + s[i].sh_offset + k * sizeof y, sizeof y);
+      if (!y.st_name || ELF64_ST_BIND(y.st_info) == STB_LOCAL) continue;
+      const uint64_t h = key(o.data() + s[s[i].sh_link].sh_offset + y.st_name);
+      if (!all) { if (y.st_shndx == SHN_UNDEF) root(h); continue; }
+      in_libraries.insert(h);
+      if (y.st_shndx == SHN_UNDEF) wanted_by_libraries.insert(h);
+    }
+  }
+}
+static void read_library(const string &path, const vector<string> &dirs, int depth = 0) {
+  static std::set<string> done;
+  if (!done.insert(path).second || depth > 3) return;
+  string text;
+  if (!read_file(path, text)) return;
+  if (text.starts_with("!<arch>\n")) {
+    for (size_t at = 8; at + 60 <= text.size();) {
+      const size_t size = strtoul(text.c_str() + at + 48, nullptr, 10);
+      string part = text.substr(at + 60, size); // for the alignment
+      names_of(path, part, true), at += 60 + size + size % 2;
+    }
+  } else if (text.starts_with(ELFMAG)) names_of(path, text, true);
+  else if (text.size() < 65536) // a script of the linker that names the libraries
+    for (auto &w : words_of(text)) {
+      if (w[0] == '/') read_library(w, dirs, depth + 1);
+      if (w.starts_with("-l")) for (auto &d : dirs) if (!access((d + "/lib" + w.substr(2) + ".so").c_str(), R_OK)) { read_library(d + "/lib" + w.substr(2) + ".so", dirs, depth + 1); break; }
+    }
+}
+static void read_libraries() {
+  static bool done = false;
+  if (std::exchange(done, true)) return;
+  string log;
+  if (!link_command(log)) return;
+  vector<string> dirs;
+  bool only_static = false;
+  for (auto &a : g.link) if (a.starts_with("-L")) dirs.push_back(a.substr(2));
+  for (size_t i = 1; i < g.link.size(); ++i) {
+    const string &a = g.link[i];
+    if (a == "-static" || a == "-Bstatic") only_static = true;
+    if (a == "-Bdynamic") only_static = false;
+    if (a.starts_with("-l")) {
+      for (auto &d : dirs) {
+        const string so = d + "/lib" + a.substr(2) + ".so", ar = d + "/lib" + a.substr(2) + ".a";
+        if (!only_static && !access(so.c_str(), R_OK)) { read_library(so, dirs); break; }
+        if (!access(ar.c_str(), R_OK)) { read_library(ar, dirs); break; }
+      }
+    } else if (a[0] != '-' && a.find('/') != a.npos && g.link[i - 1] != "-dynamic-linker" && g.link[i - 1] != "-o") read_library(a, dirs);
+    else if (a[0] != '-' && ends_with_any(a, {".a", ".o", ".so"}) && a != "GCCPLUS_OBJECTS.o") read_library(a, dirs);
+  }
+  root(key("main")), root(key("_start"));
+}
+static bool add(size_t i) {
+  if (graphs.size() < g.files.size()) graphs.resize(g.files.size());
+  graphs[i].reset(), again.erase(i);
+  string b;
+  uint32_t head[4];
+  if (!read_file(object(i, ".log.nothrow.graph"), b) || b.size() < 16) return false;
+  memcpy(head, b.data(), 16);
+  auto [d, n, u, r] = head;
+  if (b.size() != 16 + 8ull * n + 4ull * (d + 1) + 4ull * u + 4ull * r + d) return false;
+  auto x = std::make_unique<Graph>();
+  const char *at = b.data() + 16;
+  auto take = [&](auto &v, size_t k) { v.resize(k), memcpy(v.data(), at, k * sizeof v[0]), at += k * sizeof v[0]; };
+  take(x->names, n), take(x->first, d + 1), take(x->uses, u), take(x->roots, r), take(x->kinds, d);
+  x->seen.assign(d, false);
+  for (uint32_t k = 0; k < d; ++k) {
+    if (!x->kinds[k]) continue;
+    uint32_t &head_of = where[x->names[k]];
+    places.push_back({uint32_t(i), k, head_of}), head_of = places.size() - 1;
+  }
+  graphs[i] = std::move(x);
+  return true;
+}
+static void answer(size_t i, uint32_t what) {
+  if (what == 1 && i < graphs.size() && graphs[i]) graphs[i]->answered = true;
+  __atomic_store_n(&g.answers[i], count > slots / 4 * 3 ? 2 : what, __ATOMIC_RELEASE);
+  syscall(SYS_futex, &g.answers[i], FUTEX_WAKE, 1, nullptr, nullptr, 0);
+}
+// All files are there.
+static void decide() {
+  read_libraries();
+  known = true;
+  for (uint64_t h : roots) reach(h);
+  for (size_t i = 0; i < graphs.size(); ++i) if (graphs[i]) start_at(i);
+}
+static uint64_t mark() { return owners_mark() ^ 0x72656163; }
+static void save() {
+  if (!on() || !known) return;
+  string text(8, 0);
+  const uint64_t m = mark();
+  memcpy(text.data(), &m, 8);
+  for (size_t i = 0; i < slots; ++i) if (g.reached[i]) text.append(reinterpret_cast<const char *>(&g.reached[i]), 8);
+  write_file(g.objdir + "/reached", text);
+}
+static void load() {
+  string text;
+  if (!on() || known || !read_file(getenv("GCCPLUS_REACHED_FILE") ? getenv("GCCPLUS_REACHED_FILE") : g.objdir + "/reached", text) || text.size() < 16) return;
+  vector<uint64_t> all(text.size() / 8);
+  memcpy(all.data(), text.data(), all.size() * 8);
+  if (all[0] != mark()) return;
+  known = true;
+  for (size_t i = 1; i < all.size(); ++i) reach(all[i]);
+}
+// Names that the linker did not find, and that a file left out.
+static void missing(std::set<string> &names) {
+  if (!on() || !known) return;
+  for (auto n = names.begin(); n != names.end();) {
+    const uint64_t h = key(*n);
+    const size_t before = again.size();
+    if (!has(h) && where.count(h)) roots.insert(h), reach(h), walk();
+    n = again.size() > before ? names.erase(n) : std::next(n);
+  }
+}
+} // namespace live
+
 struct Jobs {
   vector<size_t> todo;   // the largest first
   vector<char> begun;    // by place in todo
   std::set<size_t> running;
+  std::set<size_t> waiting;  // of those, for what the program reaches
+  vector<size_t> ready;      // of those, when it is known: the one with the most work last
+  vector<size_t> later;      // stopped as too many waited
+  std::deque<size_t> next;   // places in todo that come before the others
   std::deque<size_t> plain; // to compile without shared headers
   std::map<size_t, std::unique_ptr<Plain>> running_plain;
   bool good = true;      // no error in those
@@ -1027,12 +1281,6 @@ static Jobs prepare_jobs(vector<size_t> todo, bool whole, bool background) {
 static Jobs *early = nullptr;
 
 // Which file has which function, and where each file starts: for the next server, so that files get the same code again.
-static uint64_t owners_mark() {
-  uint64_t h = hash("owners 1");
-  for (auto &a : g.flags) h = hash(a, h);
-  for (auto &f : g.files) h = hash(f.path, h);
-  return h;
-}
 static void save_owners() {
   if (!g.optimised || g.exact) return;
   vector<uint64_t> all{owners_mark(), g.files.size()};
@@ -1069,6 +1317,7 @@ static void start_job(Jobs &jobs, size_t place, int layer) {
   File &f = g.files[i];
   jobs.begun[place] = true;
   f.built = false, f.start = now();
+  if (live::on()) g.answers[i] = 0;
   static unsigned number = 0;
   f.made = object(i, format(".new%u.o", ++number).c_str()); // a compiler that was stopped can still write to its own
   if (!f.try_part) read_file(f.path, f.reads);
@@ -1082,7 +1331,8 @@ static void start_job(Jobs &jobs, size_t place, int layer) {
     if (f.includes == includes) layer = std::min(layer, f.layer ? f.layer : layer_of(f));
     if (f.includes == includes) f.layer = layer;
   }
-  if (layer < 0 || f.plain || (f.plain = misfit(f)) ||
+  if (g.optimised && !f.plain && (f.alone = f.alone || misfit(f))) layer = std::min(layer, 0);
+  if (layer < 0 || f.plain || (!f.alone && (f.plain = misfit(f))) ||
       !ask(layer, {f.try_part ? "F" : f.keep ? "K" : "C", std::to_string(i), f.path, f.made, object(i, ".log"), object(i, ".notes"), f.try_part ? f.edits : "", object(i, ".names"), g.bodies ? g.objdir + "/bodies.txt" : ""}))
     jobs.plain.push_back(i);
   else jobs.running.insert(i);
@@ -1101,11 +1351,51 @@ static void job_done(size_t i) {
   f.part = false, f.text = std::move(f.reads), f.reads.clear();
   unlink(object(i, ".names").c_str());
 }
+static size_t active(const Jobs &jobs) { return jobs.running.size() - jobs.waiting.size() + jobs.running_plain.size(); }
+// How much memory is free, as a part of all of it.
+static double free_memory() {
+  string text;
+  char room[4096];
+  const int fd = open("/proc/meminfo", O_RDONLY | O_CLOEXEC);
+  const ssize_t n = fd < 0 ? 0 : read(fd, room, sizeof room - 1);
+  if (fd >= 0) close(fd);
+  text.assign(room, std::max<ssize_t>(n, 0));
+  auto field = [&](const char *name) { const size_t at = text.find(name); return at == text.npos ? 0 : strtod(text.c_str() + at + strlen(name), nullptr); };
+  const double all = field("MemTotal:");
+  return all > 0 ? field("MemAvailable:") / all : 1;
+}
+// The compiler of file I wrote what the file uses, and waits for what the program reaches.
+static void graph_ready(Jobs &jobs, size_t i) {
+  if (!jobs.running.count(i)) return;
+  if (!live::on() || !live::add(i)) { live::answer(i, 2); return; }
+  if (live::known) { live::start_at(i), live::answer(i, 1); return; }
+  live::read_libraries();
+  static const double least = getenv("GCCPLUS_LEAST_MEMORY") ? atof(getenv("GCCPLUS_LEAST_MEMORY")) : 0.2;
+  static double lowest = 1;
+  lowest = std::min(lowest, free_memory());
+  if (free_memory() < least) { live::answer(i, 3); return; } // what it uses is known, and that is enough for now
+  jobs.waiting.insert(i);
+}
+static void go_on_waiting(Jobs &jobs, bool all_started) {
+  if (!live::known) {
+    if (!all_started || active(jobs) || !jobs.plain.empty() || (jobs.waiting.empty() && jobs.later.empty())) return;
+    stamp("all files known");
+    live::decide();
+    stamp("knows what the program reaches");
+    jobs.ready.assign(jobs.waiting.begin(), jobs.waiting.end());
+    std::sort(jobs.ready.begin(), jobs.ready.end(), [](size_t a, size_t b) { return live::graphs[a]->work < live::graphs[b]->work; });
+    for (size_t i : std::exchange(jobs.later, {})) jobs.todo.push_back(i), jobs.begun.push_back(false);
+  }
+  for (; !jobs.ready.empty() && active(jobs) < g.jobs; jobs.ready.pop_back()) jobs.waiting.erase(jobs.ready.back()), live::answer(jobs.ready.back(), 1);
+}
 static void finish_job(Jobs &jobs, const string &m) {
   size_t i;
   int status;
   long user, kernel, faults;
+  if (sscanf(m.c_str(), "G %zu", &i) == 1) { graph_ready(jobs, i); return; }
   if (sscanf(m.c_str(), "D %zu %d %ld %ld %ld", &i, &status, &user, &kernel, &faults) != 5 || !jobs.running.erase(i)) return;
+  jobs.waiting.erase(i), std::erase(jobs.ready, i);
+  if (WIFEXITED(status) && WEXITSTATUS(status) == 78) { jobs.later.push_back(i), unlink(g.files[i].made.c_str()); return; }
   if (jobs.todo.size() == 1) stamp("compiler ended");
   File &f = g.files[i];
   f.time = now() - f.start, f.user = user * 1e-6, f.kernel = kernel * 1e-6;
@@ -1123,6 +1413,11 @@ static void finish_job(Jobs &jobs, const string &m) {
   // Saved during a background compile: what it made is of no use, and what was there before still is.
   string text;
   const bool late = jobs.background && (!read_file(f.path, text) || text != f.reads);
+  if (status && g.optimised && !f.alone && !late) { // perhaps because of the shared headers
+    f.alone = true, unlink(f.made.c_str()), leave_claims({i});
+    jobs.next.push_back(jobs.todo.size()), jobs.todo.push_back(i), jobs.begun.push_back(false);
+    return;
+  }
   if (status || late) { unlink(f.made.c_str()), jobs.plain.push_back(i); return; }
   f.notes.clear(), f.needs_of = 0;
   read_notes(object(i, ".notes"), &f.notes, whole_path(f.path));
@@ -1130,7 +1425,6 @@ static void finish_job(Jobs &jobs, const string &m) {
   g.say += log;
   job_done(i);
 }
-static size_t active(const Jobs &jobs) { return jobs.running.size() + jobs.running_plain.size(); }
 // Files that do not fit the shared headers, or that have an error with them: to be sure of the error, they compile without.
 static void care_for_plain(Jobs &jobs, size_t limit) {
   eventfd_t n;
@@ -1144,6 +1438,7 @@ static void care_for_plain(Jobs &jobs, size_t limit) {
     g.say += p->log;
     f.time = now() - f.start;
     if (!p->good || !plain_result(i)) { jobs.good = false; continue; }
+    if (string o; live::on() && read_file(object(i), o)) live::names_of(object(i), o, false);
     if (g.verbose && f.plain) g.say += "a macro of the shared headers changes in " + f.path + "\n";
     else if (g.verbose) {
       string log;
@@ -1227,10 +1522,11 @@ static void start_early(int layer) {
   if (static size_t looked = 0; looked != g.layers.size()) {
     looked = g.layers.size(), g.words.clear();
     for (size_t p = 0; p < early->todo.size(); ++p)
-      if (!early->begun[p] && misfit(g.files[early->todo[p]])) g.files[early->todo[p]].plain = true, start_job(*early, p, layer);
+      if (!early->begun[p] && misfit(g.files[early->todo[p]])) (g.optimised ? g.files[early->todo[p]].alone : g.files[early->todo[p]].plain) = true, start_job(*early, p, layer);
     g.words.clear();
   }
   care_for_plain(*early, g.jobs - 1);
+  for (; !early->next.empty() && active(*early) + 1 < g.jobs; early->next.pop_front()) start_job(*early, early->next.front(), layer);
   for (size_t p = 0; p < early->todo.size() && active(*early) + 1 < g.jobs; ++p) {
     if (early->begun[p]) continue;
     auto &own = g.files[early->todo[p]].shared;
@@ -1265,14 +1561,20 @@ static bool compile(vector<size_t> todo, bool whole = false, bool background = f
   for (size_t next = 0;;) {
     for (; !g.finished.empty(); g.finished.pop_front()) finish_job(jobs, g.finished.front());
     if (!background) care_for_plain(jobs, g.jobs);
+    for (; !jobs.next.empty() && active(jobs) < g.jobs; jobs.next.pop_front())
+      if (!jobs.begun[jobs.next.front()]) start_job(jobs, jobs.next.front(), k);
     for (; next < jobs.todo.size() && active(jobs) < g.jobs; ++next)
       if (!jobs.begun[next]) start_job(jobs, next, k);
+    if (!jobs.waiting.empty() || !jobs.later.empty()) {
+      go_on_waiting(jobs, next == jobs.todo.size());
+      if (next < jobs.todo.size() && active(jobs) < g.jobs) continue;
+    }
     if (!active(jobs) && next == jobs.todo.size() && (background || jobs.plain.empty())) break;
     if (!active(jobs) || (!background && !jobs.plain.empty() && active(jobs) < g.jobs)) continue;
     pollfd all[max_layers + 1];
     for (int j = 0; j <= k; ++j) all[j] = {g.fds[j][0], POLLIN, 0};
     all[k + 1] = {background ? g.listener : plain_ones.event, POLLIN, 0};
-    const int n = poll(all, k + 2, background || jobs.running.empty() ? -1 : 60000);
+    const int n = poll(all, k + 2, background || jobs.running.size() == jobs.waiting.size() ? -1 : 60000);
     if (background && all[k + 1].revents && !jobs.stopped) jobs.stopped = true, ask(k, {"Z"});
     if (!n) {
       g.say += "gccplus: the compiler process does not answer\n";
@@ -1366,21 +1668,7 @@ static void new_bodies(const std::unordered_map<string, uint64_t> &loaded, bool 
 }
 
 static bool link_program(string &log, bool plain_names = false) {
-  if (g.link.empty()) {
-    vector<string> cmd = {g.gcc};
-    cmd.insert(cmd.end(), g.flags.begin(), g.flags.end());
-    for (const char *a : {"-###", "-fuse-ld=mold", "-o", "GCCPLUS_OUT", "GCCPLUS_OBJECTS.o"}) cmd.push_back(a);
-    cmd.insert(cmd.end(), g.libs.begin(), g.libs.end());
-    vector<string> found = command_with(cmd, "collect2");
-    if (found.empty()) { log = "gccplus: g++ names no linker\n"; return false; }
-    found[0] = g.mold;
-    if (!g.libraries.empty()) found.insert(found.begin() + 1, {"-rpath", g.libraries});
-    for (size_t i = 0; i < found.size(); ++i) {
-      if (found[i] == "-plugin") { ++i; continue; }
-      if (found[i].starts_with("-plugin-opt") || found[i] == "-fuse-ld=mold") continue;
-      g.link.push_back(found[i]);
-    }
-  }
+  if (!link_command(log)) return false;
   vector<string> cmd;
    for (auto &a : g.link) {
     if (a == "GCCPLUS_OUT") cmd.push_back(g.out + ".new");
@@ -1421,6 +1709,7 @@ static vector<size_t> users_of_missing(const string &log, bool &bodies) {
     size_t e = log.find('\n', at);
     missing.insert(log.substr(at, e - at));
   }
+  live::missing(missing);
   if (g.bodies) {
     std::set<string> found;
     undefined_in(g.objdir + "/bodies.o", missing, found);
@@ -1450,7 +1739,7 @@ static bool build() {
   if (g.files.empty()) {
     for (auto &s : g.sources) g.files.push_back({}), g.files.back().path = s;
     choose_headers();
-    load_owners();
+    load_owners(), live::load();
     vector<size_t> all(g.files.size());
     std::iota(all.begin(), all.end(), size_t(0));
     first = prepare_jobs(std::move(all), false, false), early = &first;
@@ -1481,6 +1770,11 @@ static bool build() {
   const bool linked = !access(g.out.c_str(), X_OK);
   if (todo.empty() && linked && !g.relink) return true;
   if (!todo.empty() && !compile(todo, false, false, first.todo.empty() ? nullptr : &first)) return false;
+  for (int round = 0; !live::again.empty() && round < 8; ++round) {
+    vector<size_t> more(live::again.begin(), live::again.end());
+    if (g.verbose) g.say += format("%zu files compile again for functions that are used now\n", more.size());
+    if (!compile(more)) return false;
+  }
   // The files together found all includes. The keys from before that would not match in the next build.
   for (auto &f : g.files)
     if (f.built && f.key && f.needs_of != g.graph_state) f.key = key_with_headers(f), f.headers = key_of_headers(f);
@@ -1491,6 +1785,8 @@ static bool build() {
   for (int round = 0; !ok && round < 8; ++round) {
     bool bodies = false;
     vector<size_t> more = users_of_missing(log, bodies);
+    more.insert(more.end(), live::again.begin(), live::again.end());
+    std::sort(more.begin(), more.end()), more.erase(std::unique(more.begin(), more.end()), more.end());
     if (more.empty() && !bodies) break;
     if (bodies) new_bodies(loaded, true);
     if (g.verbose) {
@@ -1581,6 +1877,7 @@ static string receive_all(int fd) {
   return r;
 }
 static void prepare() {
+  if (live::possible()) live::prepare();
   g.slots = 1 << 20;
   g.claims_fd = memfd_create("claims", MFD_CLOEXEC);
   if (ftruncate(g.claims_fd, g.slots * 8)) perror("gccplus"), exit(1);
@@ -1611,12 +1908,12 @@ int main(int argc, char **argv) {
   fs::create_directories(g.objdir);
   if (g.fresh) // also no code from before
     for (auto &f : fs::directory_iterator(g.objdir))
-      if (const string n = f.path().filename(); n == "owners" || n.ends_with(".functions") || n.ends_with(".unit") || n.ends_with(".small")) unlink(f.path().c_str());
+      if (const string n = f.path().filename(); n == "owners" || n == "reached" || n.ends_with(".functions") || n.ends_with(".unit") || n.ends_with(".small")) unlink(f.path().c_str());
   if (g.once) {
     prepare();
     bool ok = g.identical ? identical::build() : build();
     fputs(g.say.c_str(), stderr);
-    if (ok && !g.identical) save_owners();
+    if (ok && !g.identical) save_owners(), live::save();
     drop_layers(0);
     return !ok;
   }
@@ -1663,6 +1960,6 @@ int main(int argc, char **argv) {
     bool ok = g.identical ? identical::build() : build();
     send_all(c, (ok ? "0" : "1") + g.say), close(c);
     if (g.identical) identical::prepare();
-    else if (ok) save_owners(), refresh();
+    else if (ok) save_owners(), live::save(), refresh();
   }
 }

@@ -180,6 +180,64 @@ sed -i 's/counts.first = 2;/counts.first = 3;/' opt/b.cc; o '800 6 41 14 305' 'f
 (cd opt && "$G" -stop -- a.cc b.cc) > /dev/null 2>&1; export GCCPLUS_CHECK_REUSE=1
 echo '// comment' >> opt/h.h; o '800 6 41 14 305' 'all compiled again and compared' '[1-9][0-9]* as before'
 (cd opt && "$G" -stop -- a.cc b.cc) > /dev/null 2>&1; unset GCCPLUS_CHECK_REUSE GCCPLUS_TIMES
+# What the program does not reach is left out, but not what a library, another file or the linker needs
+rm -rf reach && mkdir reach
+cat > reach/h.h <<'H'
+#include <memory>
+struct Base { virtual ~Base() {} virtual int get() const { return 1; } };
+std::unique_ptr<Base> make();
+int idle(int), from_library(int);
+extern "C" int called_from_c(int), c_library(int);
+void hook() __attribute__((weak));
+template <class T> struct Table { static int size; int get() const { return size + sizeof(T); } };
+template <class T> int Table<T>::size = 5;
+extern template struct Table<long>;
+H
+cat > reach/a.cc <<'H'
+#include "h.h"
+#include <cstdio>
+extern int __start_numbers[], __stop_numbers[];
+int by_name(int);
+int main() {
+  int n = 0, r = 0;
+  for (int *p = __start_numbers; p < __stop_numbers; ++p) n += *p;
+  if (hook) hook();
+#ifdef __x86_64__
+  asm("sub $256, %%rsp; call _Z7by_namei; add $256, %%rsp" : "=a"(r) : "D"(4) : "rsi", "rdx", "rcx", "r8", "r9", "r10", "r11", "memory", "cc");
+#else
+  r = by_name(4);
+#endif
+  printf("%d %d %d %d %d\n", c_library(3), from_library(3), n, r, Table<long>().get() /*more*/);
+}
+H
+cat > reach/b.cc <<'H'
+#include "h.h"
+struct Other : Base { int get() const override { return idle(7) + 1; } };
+static int twice(int x) { return 2 * x; }
+int idle(int x) { return twice(x) + 3; }
+std::unique_ptr<Base> make() { return std::make_unique<Other>(); }
+int called_from_c(int x) { return x + 100; }
+namespace part { int callback(int x) { return x + 200; } }
+int by_name(int x) { return x + 300; }
+void hook() { called_from_c(1); puts("hook"); }
+static int one __attribute__((section("numbers"), used)) = 11;
+static int two __attribute__((section("numbers"), used)) = 22;
+template struct Table<long>;
+H
+sed -i '1i #include <cstdio>' reach/b.cc
+echo 'extern "C" int called_from_c(int); extern "C" int c_library(int x) { return called_from_c(x) + 1000; }' > reach/c.cc
+echo 'namespace part { int callback(int); } int from_library(int x) { return part::callback(x) + 2000; }' > reach/d.cc
+(cd reach && "$P" -O2 -c c.cc && ar rc libc_part.a c.o && "$P" -O2 -shared -fPIC -o libd_part.so d.cc) || bad=1
+h() { # expected output, name, a function, 1 if the program has it, options
+  (cd reach && LD_LIBRARY_PATH=.:$LD_LIBRARY_PATH timeout "${LIMIT:-60}" "$G" -v -o app -- -std=c++20 -O2 ${5-} a.cc b.cc -L. -lc_part -ld_part -Wl,-rpath,. ) > log 2>&1; c=$?; r=$(cd reach && LD_LIBRARY_PATH=.:$LD_LIBRARY_PATH ./app 2>&1 | tr '\n' ' ')
+  s=$(nm reach/app | grep -c " $3\$")
+  if [ "$c $r $s" = "0 $1 $4" ]; then echo "ok: what the program reaches, $2"; else bad=1; echo "WRONG: what the program reaches, $2: got $c $r $s, expected 0 $1 $4"; head -c 3000 log; fi
+}
+h 'hook 1103 2203 33 304 13 ' build _Z4idlei 0
+sed -i 's|/\*more\*/|+ make()->get()|' reach/a.cc; h 'hook 1103 2203 33 304 31 ' 'edit that uses more' _Z4idlei 1
+sed -i 's|make()->get()|idle(1)|' reach/a.cc; h 'hook 1103 2203 33 304 18 ' 'another function' _Z4idlei 1
+sed -i 's|+ idle(1)||' reach/a.cc; h 'hook 1103 2203 33 304 13 ' 'all exported' _Z4idlei 1 -rdynamic
+(cd reach && "$G" -stop -- a.cc b.cc) > /dev/null 2>&1
 # A file that includes itself: the text below its includes counts above them too
 cat > s.cc <<'H'
 #ifndef INSIDE

@@ -42,6 +42,8 @@
 #include <sys/resource.h>
 #include <sys/signalfd.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
+#include <linux/futex.h>
 
 extern char **environ;
 /* There only in a build that records a profile.  */
@@ -53,7 +55,7 @@ extern void (*symtab_prepare_hook) (void);
 extern void (*symtab_optimized_hook) (void);
 extern bool (*symtab_unit_hook) (void);
 extern void symtab_wake_1 (symtab_node *);
-static void leave_to_others (vec<symtab_node *> &);
+static void leave_to_others (vec<symtab_node *> &, bool = false);
 extern void symtab_wake_all (void);
 extern void (*compiled_hook) (void);
 extern tree cdtor_comdat_group (tree, tree);
@@ -81,7 +83,7 @@ static size_t claim_slots;
 /* With GCCPLUS_TIMES, the processor time in ms at the end of each phase goes to the log of the file.  */
 static double phase[5];
 /* Functions that this file emits, that it leaves to others, and that it did not even instantiate.  */
-static int kept = 0, given = 0, skipped = 0, given_late = 0;
+static int kept = 0, given = 0, skipped = 0, given_late = 0, unreached = 0;
 
 static double
 processor_time (void)
@@ -461,7 +463,7 @@ write_small (void)
     }
 }
 
-static void share_rest (void);
+static void share_rest (bool = false);
 static char *read_text (const char *, size_t *);
 
 /* With optimization: what the object of this file was made from, and the functions of headers that it has for other files
@@ -680,6 +682,12 @@ large_body (tree fn)
   return DECL_SAVED_TREE (fn) && cp_walk_tree (&DECL_SAVED_TREE (fn), count_tree, &left, NULL);
 }
 
+/* What the server found that the program reaches, for all files together: an answer for each file, and the names.  */
+static uint32_t *answers;
+static uint64_t *reached;
+static size_t answer_slots, reached_slots;
+static hash_set<symtab_node *> *large_early; /* that one file will emit */
+
 /* For a function that something here uses: whether another file emits it.  Turns it and its group into declarations then.  */
 static bool
 emitted_elsewhere (symtab_node *symbol)
@@ -731,6 +739,14 @@ emitted_elsewhere (symtab_node *symbol)
       large = large || large_for_this_file (IDENTIFIER_POINTER (group));
       if (!large)
 	return false;
+      /* What the program does not reach does not count, see ask_what_is_reached.  */
+      if (answers && !claimed_elsewhere (decl, IDENTIFIER_POINTER (group), false))
+	{
+	  if (!large_early)
+	    large_early = new hash_set<symtab_node *>;
+	  large_early->add (node);
+	  return false;
+	}
     }
   const char *own = resident_function_mode ? IDENTIFIER_POINTER (DECL_ASSEMBLER_NAME (decl)) : NULL;
   if (!(own && old_has (own) && !touches_main (decl)) && !claimed_elsewhere (decl, IDENTIFIER_POINTER (group), true))
@@ -753,9 +769,9 @@ emitted_elsewhere (symtab_node *symbol)
 
 /* After inlining: of the shared functions that are still called, one file writes each.  */
 static void
-share_rest (void)
+share_rest (bool early)
 {
-  if (phase[0])
+  if (phase[0] && !early)
     phase[3] = processor_time ();
   static const bool on = !getenv ("GCCPLUS_KEEP_SMALL");
   if (unit < 0 || !claims || !optimize || resident_function_mode || resident_bodies_mode || seen_error () || !on)
@@ -789,7 +805,7 @@ share_rest (void)
 	    for (symtab_node *n = f->same_comdat_group; n != f; n = n->same_comdat_group)
 	      all.safe_push (n);
 	  tree group = f->get_comdat_group_id ();
-	  bool can = group && DECL_COMDAT (f->decl);
+	  bool can = group && DECL_COMDAT (f->decl) && (!early || large_early->contains (f));
 	  for (symtab_node *n : all)
 	    can = can && !n->force_output && TREE_CODE (n->decl) == FUNCTION_DECL
 		  && !lookup_attribute ("always_inline", DECL_ATTRIBUTES (n->decl));
@@ -806,7 +822,7 @@ share_rest (void)
 			for (gimple_stmt_iterator i = gsi_start_nondebug_bb (bb); !gsi_end_p (i); gsi_next_nondebug (&i))
 			  size++;
 		    }
-	      if (size > most)
+	      if (size > most || early)
 		known_large (IDENTIFIER_POINTER (group), true);
 	      for (symtab_node *n : all)
 		{
@@ -820,14 +836,23 @@ share_rest (void)
 			work.safe_push (n);
 		    }
 		}
-	      if (elsewhere)
+	      if (early)
+		{
+		  (elsewhere ? given : kept)++;
+		  if (elsewhere)
+		    continue;
+		}
+	      else if (elsewhere)
 		{
 		  given_late++;
 		  late_given.safe_push (IDENTIFIER_POINTER (group));
 		  continue;
 		}
-	      kept++;
-	      late_kept.safe_push (IDENTIFIER_POINTER (group));
+	      else
+		{
+		  kept++;
+		  late_kept.safe_push (IDENTIFIER_POINTER (group));
+		}
 	    }
 	  else
 	    for (symtab_node *n : all)
@@ -842,13 +867,13 @@ share_rest (void)
       for (unsigned i = 0; node->iterate_reference (i, ref); i++)
 	add (ref->referred);
     }
-  leave_to_others (gone);
+  leave_to_others (gone, early);
   symtab->remove_unreachable_nodes (NULL);
 }
 
 /* Other files write these.  What is public becomes a declaration.  */
 static void
-leave_to_others (vec<symtab_node *> &all)
+leave_to_others (vec<symtab_node *> &all, bool early)
 {
   for (symtab_node *n : all)
     {
@@ -865,10 +890,12 @@ leave_to_others (vec<symtab_node *> &all)
 	  thunk->thunk = false;
 	}
       /* The passes that optimize look at each function that is called, and expect a body of each that is defined.  */
-      if (cgraph_node *f = dyn_cast<cgraph_node *> (n); optimize && f && !f->analyzed)
+      if (cgraph_node *f = dyn_cast<cgraph_node *> (n); optimize && f && (!f->analyzed || early))
 	{
 	  if (f->previous == f)
 	    symtab_wake_1 (f);
+	  if (f->analyzed && !f->alias && !f->thunk)
+	    f->release_body ();
 	  f->reset ();
 	}
     }
@@ -1198,6 +1225,15 @@ resident_init (void)
   c_register_pragma_with_early_handler ("GCC", "gccplus_header", ignore, before_header);
   cpp_included_hook = note_include;
   compiled_hook = resident_finish;
+  if (const char *table = getenv ("GCCPLUS_REACHED"))
+    {
+      int file = -1;
+      sscanf (table, "%d %zu %zu", &file, &answer_slots, &reached_slots);
+      void *p = mmap (NULL, answer_slots * 4 + reached_slots * 8, PROT_READ, MAP_SHARED, file, 0);
+      if (p != MAP_FAILED)
+	answers = (uint32_t *) p, reached = (uint64_t *) (answers + answer_slots);
+      close (file);
+    }
   if (const char *table = getenv ("GCCPLUS_CLAIMS"))
     {
       int file = -1;
@@ -1525,6 +1561,136 @@ check_nothrow (void)
       whole_file ("a function can throw now");
 }
 
+static bool
+is_reached (uint64_t h)
+{
+  for (size_t i = h & (reached_slots - 1);; i = (i + 1) & (reached_slots - 1))
+    if (uint64_t v = __atomic_load_n (&reached[i], __ATOMIC_RELAXED); v == h)
+      return true;
+    else if (!v)
+      return false;
+}
+
+static uint64_t
+hash_symbol (symtab_node *n)
+{
+  const char *name = IDENTIFIER_POINTER (DECL_ASSEMBLER_NAME (n->decl));
+  return hash_name (name + (*name == '*')) | 1;
+}
+
+/* The program has code that nothing in it can reach, from its start on.  That is known when all files are parsed: this one
+   says what each of its symbols uses, and waits for the names that count.  What is left out here becomes a declaration.  */
+static void
+ask_what_is_reached (void)
+{
+  hash_map<symtab_node *, uint32_t> place;
+  auto_vec<symtab_node *> nodes;
+  auto_vec<uint32_t> first, uses, roots;
+  auto number = [&] (symtab_node *n) {
+    bool there;
+    uint32_t &k = place.get_or_insert (n, &there);
+    if (!there)
+      k = nodes.length (), nodes.safe_push (n);
+    return k;
+  };
+  symtab_node *n;
+  FOR_EACH_SYMBOL (n)
+    if (n->definition)
+      number (n);
+  const unsigned defined = nodes.length ();
+  for (unsigned k = 0; k < defined; k++)
+    {
+      n = nodes[k];
+      first.safe_push (uses.length ());
+      if (cgraph_node *f = dyn_cast<cgraph_node *> (n))
+	for (cgraph_edge *e = f->callees; e; e = e->next_callee)
+	  uses.safe_push (number (e->callee));
+      ipa_ref *ref = NULL;
+      for (unsigned i = 0; n->iterate_reference (i, ref); i++)
+	uses.safe_push (number (ref->referred));
+      if (n->same_comdat_group)
+	uses.safe_push (number (n->same_comdat_group));
+      if (n->force_output || n->ref_by_asm || n->no_reorder || DECL_PRESERVE_P (n->decl) || n->in_init_priority_hash
+	  || (TREE_CODE (n->decl) == FUNCTION_DECL && (DECL_STATIC_CONSTRUCTOR (n->decl) || DECL_STATIC_DESTRUCTOR (n->decl)))
+	  || (n->get_section () && !n->implicit_section))
+	roots.safe_push (k);
+    }
+  first.safe_push (uses.length ());
+  auto_vec<uint64_t> names;
+  for (unsigned k = 0; k < nodes.length (); k++)
+    names.safe_push (TREE_PUBLIC (nodes[k]->decl) ? hash_symbol (nodes[k]) : 0);
+  /* The definitions that other files can use come with a mark.  */
+  auto_vec<uint8_t> kinds;
+  for (unsigned k = 0; k < defined; k++)
+    kinds.safe_push (!TREE_PUBLIC (nodes[k]->decl) || DECL_EXTERNAL (nodes[k]->decl) ? 0
+		     : !DECL_COMDAT (nodes[k]->decl) ? 1 : nodes[k]->forced_by_abi ? 3 : 2);
+  const char *path = concat (nothrow_path, ".graph", NULL);
+  FILE *f = fopen (path, "w");
+  const uint32_t head[4] = { defined, nodes.length (), uses.length (), roots.length () };
+  if (!f)
+    fatal_error (UNKNOWN_LOCATION, "cannot write %qs: %m", path);
+  fwrite (head, sizeof head, 1, f);
+  fwrite (names.address (), 8, names.length (), f);
+  fwrite (first.address (), 4, first.length (), f);
+  fwrite (uses.address (), 4, uses.length (), f);
+  fwrite (roots.address (), 4, roots.length (), f);
+  fwrite (kinds.address (), 1, kinds.length (), f);
+  fclose (f);
+  char text[32];
+  snprintf (text, sizeof text, "G %d", unit);
+  say (text);
+  const pid_t parent = getppid ();
+  uint32_t answer;
+  while (!(answer = __atomic_load_n (&answers[unit], __ATOMIC_ACQUIRE)))
+    {
+      timespec most = { 1, 0 };
+      syscall (SYS_futex, &answers[unit], FUTEX_WAIT, 0, &most, NULL, 0);
+      if (getppid () != parent)
+	_exit (1);
+    }
+  if (answer == 3) /* too many wait */
+    _exit (78);
+  if (answer != 1) /* all of it */
+    return;
+  auto_vec<symtab_node *> gone;
+  for (unsigned k = 0; k < defined; k++)
+    if (kinds[k] && !is_reached (names[k]))
+      gone.safe_push (nodes[k]);
+  if (gone.is_empty ())
+    return;
+  leave_to_others (gone, true);
+  for (symtab_node *n : gone)
+    {
+      n->force_output = n->forced_by_abi = n->externally_visible = false;
+      if (varpool_node *v = dyn_cast<varpool_node *> (n))
+	{
+	  v->remove_all_references ();
+	  v->definition = v->analyzed = false;
+	}
+    }
+  symtab->remove_unreachable_nodes (NULL);
+  unreached = gone.length ();
+}
+
+static bool
+before_optimizations (void)
+{
+  if (answers && unit >= 0 && (size_t) unit < answer_slots && !seen_error ())
+    {
+      /* The first pass would set this.  What is removed here depends on it.  */
+      symtab_node *n;
+      FOR_EACH_SYMBOL (n)
+	if (n->definition && TREE_PUBLIC (n->decl) && !DECL_EXTERNAL (n->decl))
+	  n->externally_visible = true;
+      bitmap_obstack_initialize (NULL);
+      ask_what_is_reached ();
+      if (large_early)
+	share_rest (true);
+      bitmap_obstack_release (NULL);
+    }
+  return as_before ();
+}
+
 /* The file of this compiler becomes the main file.  The assembler reads its code from a pipe.  */
 static void
 start_compiler (char **field)
@@ -1585,7 +1751,7 @@ start_compiler (char **field)
   if (claims)
     symtab_elsewhere_hook = emitted_elsewhere;
   symtab_optimized_hook = whole_file_optimized;
-  symtab_unit_hook = optimize ? as_before : NULL;
+  symtab_unit_hook = optimize ? before_optimizations : NULL;
   object_path = xstrdup (field[3]);
   symtab_prepare_hook = resident_prepare_symbols;
   if (!resident_bodies_mode && field[8] && *field[8])
@@ -1847,8 +2013,8 @@ resident_finish (void)
       fprintf (stderr, "times: parse %.0f, templates and analysis %.0f, code %.0f ms; %d functions written, %d shared kept, %d left to others, %d not instantiated\n",
 	       phase[1] - phase[0], phase[2] - phase[1], processor_time () - phase[2], functions, kept, given, skipped);
       if (optimize)
-	fprintf (stderr, "optimize: before inlining %.0f, after it %.0f ms; %d left to others after inlining\n", phase[3] - phase[2],
-		 processor_time () - phase[3], given_late);
+	fprintf (stderr, "optimize: before inlining %.0f, after it %.0f ms; %d left to others after inlining, %d that the program does not reach\n",
+		 phase[3] - phase[2], processor_time () - phase[3], given_late, unreached);
     }
   int status = 0;
   if (assembler && (waitpid (assembler, &status, 0) < 0 || status) && !seen_error ())

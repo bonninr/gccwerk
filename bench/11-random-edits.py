@@ -31,7 +31,11 @@ template <class F> int apply(F f, int x) { return f(x) + 7; }
 template <class T> struct Trait { static int id() { return 1; } };
 inline int shared = counter();
 std::unique_ptr<Shape> make(int), other(int);
-int first(), second();
+int first(), second(), idle_a(int), idle_b(int);
+std::unique_ptr<Shape> idle_shape(int);
+inline int idle_in_header(int x) { static int n = 751; return x + n++; }
+template <class T> struct Idle { static int kept; int get(T x) { return int(x) + kept++ + 761; } };
+template <class T> int Idle<T>::kept = 771;
 struct Value { std::string s; int n = 401; Value(int k) : s(std::to_string(k)), n(k + 411) {} int len() const { return int(s.size()) + 421; }
   int sum(Value o) const { return n + o.n + 431; } Value next() const { Value v(n + 441); return v; } static int none() { return 451; }
   int operator()(int x) const { return x + 461; } Value &operator+=(int x) { n += x + 471; return *this; } virtual ~Value() {} virtual int kind() { return 481; }
@@ -70,6 +74,11 @@ struct Named { short s[2]; int k() const { return s[0] + 51; } operator int() co
 struct Square : Shape { int n; Square(int x) : n(x + 71) {} ~Square() { hidden += 81; } int area() const override { return n * 3; } };
 struct Error : std::runtime_error { int code; Error(int c) : std::runtime_error("e91"), code(c + 101) {} };
 static int start = counter() + 111;
+// What nothing reaches, until an edit does.
+struct Idler : Shape { int area() const override { return 781 + Idle<short>().get(2); } };
+static int idle_static(int x) { return idle_in_header(x) + 791; }
+int idle_a(int x) { return idle_static(x) + idle_b(x + 1) + 801; }
+std::unique_ptr<Shape> idle_shape(int) { return std::make_unique<Idler>(); }
 int table[] = {121, 131, 141};
 inline int in_source(int x) { static int calls = 151; return x + calls++; }
 template <class T> static int local_template(T x) { return int(x) + 161; }
@@ -88,14 +97,16 @@ int first() {
   std::sort(n.begin(), n.end(), [](const Named &a, const Named &b) { return a.s[0] > b.s[0]; });
   thread_local int t = 261; t += 1;
   r += guarded(3) + own_forced(4) + all() + Value(6).kind();
-  return r + f(5) + apply([](int x) { return x + 271; }, 4) + helper(r) + local_template(2.5) + Box<Named>(n[0]).size() + Trait<Named>::id() + t + hidden + Box<int>::made++;
+  return /*u*/r + f(5) + apply([](int x) { return x + 271; }, 4) + helper(r) + local_template(2.5) + Box<Named>(n[0]).size() + Trait<Named>::id() + t + hidden + Box<int>::made++;
 }
 '''
 B = '''#include "h.h"
 struct Circle : Shape { int r = 301; int area() const override { return r + 311; } int twice() const override { return 321; } };
+static int idle_data[] = {811, 821};
+int idle_b(int x) { return idle_data[x & 1]++ + Idle<long>().get(x) + 831; }
 static std::string text = "b331" + std::to_string(counter());
 std::unique_ptr<Shape> other(int n) { auto c = std::make_unique<Circle>(); c->r += n; return c; }
-int second() { std::vector<long> v{341, 351}; return total(v) + int(text.size()) + text[2] + apply([](int x) { return x - 361; }, 9) + Box<int>::made + shared + Trait<int>::id() + forced_twice(5) + all() + pick(4) + deep::er::lam(3); }
+int second() { std::vector<long> v{341, 351}; return /*u*/total(v) + int(text.size()) + text[2] + apply([](int x) { return x - 361; }, 9) + Box<int>::made + shared + Trait<int>::id() + forced_twice(5) + all() + pick(4) + deep::er::lam(3); }
 '''
 M = '''#include "h.h"
 #include <cstdio>
@@ -122,8 +133,12 @@ for step in range(count + 1):
         numbers = [m for m in re.finditer(r'(?<![\w.])\d*1(?![\w.])|(?<=[abe])\d\d\d?(?=")', text[name]) if m.group() not in '10' and int(m.group()) > 10]
         if '/*t' in text[name] and rnd.random() < 0.15: # a function starts to throw, or stops
             k = rnd.randrange(1, 9)
-            text[name] = text[name].replace('/*t*/', f'/*t{k}*/ if (x > 0) throw {k}; /*e*/') if '/*t*/' in text[name] else re.sub(r'/\*t\d.*?/\*e\*/', '/*t*/', text[name])
+            text[name] = text[name].replace('/*t*/', f'/*t{k}*/ if (x > 0) throw {k}; /*f*/') if '/*t*/' in text[name] else re.sub(r'/\*t\d.*?/\*f\*/', '/*t*/', text[name])
             what = f'{name}: throws or not'
+        elif '/*u' in text[name] and kind < 0.15: # a function that nothing reached is used, or not any more
+            k = rnd.choice(['idle_a(3)', 'idle_b(4)', 'idle_shape(1)->twice()', 'idle_in_header(5)', 'Idle<char>().get(6)'])
+            text[name] = text[name].replace('/*u*/', f'/*u*/{k} + /*e*/') if '/*e*/' not in text[name] else re.sub(r'/\*u\*/.*?/\*e\*/', '/*u*/', text[name])
+            what = f'{name}: uses something else'
         elif kind < 0.75 or name == 'h.h':
             m = rnd.choice(numbers)
             text[name] = text[name][:m.start()] + str(rnd.randrange(1, 90) * 10 + 1) + text[name][m.end():]
