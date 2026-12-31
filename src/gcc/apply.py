@@ -96,6 +96,9 @@ edit('gcc/cgraphunit.cc',
       '		if (!(symtab_elsewhere_hook && symtab_elsewhere_hook (edge->callee))\n		    && edge->callee->definition\n		    && (!DECL_EXTERNAL (edge->callee->decl)\n'),
      ('	    if (ref->referred->definition\n		&& (!DECL_EXTERNAL (ref->referred->decl)\n',
       '	    if (!(symtab_elsewhere_hook && symtab_elsewhere_hook (ref->referred))\n		&& ref->referred->definition\n		&& (!DECL_EXTERNAL (ref->referred->decl)\n'))
+edit('gcc/cgraphunit.cc',
+     ('  bitmap_obstack_release (NULL);\n  mark_functions_to_output ();\n', '  bitmap_obstack_release (NULL);\n  if (symtab_optimized_hook)\n    symtab_optimized_hook ();\n  mark_functions_to_output ();\n'),
+     ('bool (*symtab_elsewhere_hook) (symtab_node *);\n', 'bool (*symtab_elsewhere_hook) (symtab_node *);\n/* Called after all optimizations of the whole file.  */\nvoid (*symtab_optimized_hook) (void);\n'))
 edit('gcc/ggc-page.cc',
      ('/* Allocate SIZE bytes of anonymous memory, preferably near PREF,\n', '''/* In a process that forks, memory comes from large pages.  A new process leaves the rest of its parent's pages alone, as
    each page that it writes to would be a copy.  */
@@ -239,6 +242,7 @@ edit('gcc/varpool.cc',
      ('  gcc_checking_assert (VAR_P (decl));\n  if (node)\n    return node;\n', '  gcc_checking_assert (VAR_P (decl));\n  extern void symtab_wake_1 (symtab_node *);\n  if (node && node->previous == node)\n    symtab_wake_1 (node);\n  if (node)\n    return node;\n'))
 edit('gcc/cp/pt.cc',
      ('#include "gcc-rich-location.h"\n', '#include "gcc-rich-location.h"\n#include "resident.h"\n'),
+     ('	DECL_EXTERNAL (result) = 0;\n    }\n\n  /* If EXTERN_P,', '	{\n	  DECL_EXTERNAL (result) = 0;\n	  resident_instantiated_before (result);\n	}\n    }\n\n  /* If EXTERN_P,'),
      ('	  bool complete = tinst_complete_p (tinst);\n', '	  bool complete = tinst_complete_p (tinst) || resident_skip (tinst->maybe_get_node ());\n'))
 edit('gcc/cp/optimize.cc', ('static tree\ncdtor_comdat_group (', 'extern tree cdtor_comdat_group (tree, tree);\n\ntree\ncdtor_comdat_group ('))
 edit('gcc/cp/decl2.cc',
@@ -621,7 +625,7 @@ static void\nanalyze_functions (bool first_time)\n{'''),
      ('static void\nenqueue_node (symtab_node *node)\n{\n', 'extern void symtab_wake_1 (symtab_node *);\n\nstatic void\nenqueue_node (symtab_node *node)\n{\n  if (node->previous == node)\n    symtab_wake_1 (node);\n'),
      ('  build_type_inheritance_graph ();\n', '  if (!symtab_prepare_hook || optimize) /* else nothing asks for it */\n    build_type_inheritance_graph ();\n'),
      ('  if (symtab->dump_file)\n    fprintf (symtab->dump_file, "\\nRemoving unused symbols:");\n',
-      '  if (first_time && symtab_prepare_hook && !optimize && !symtab->dump_file)\n    leave_unknown_functions (), stay_asleep = true;\n\n  if (symtab->dump_file)\n    fprintf (symtab->dump_file, "\\nRemoving unused symbols:");\n'))
+      '  if (first_time && symtab_prepare_hook && !symtab->dump_file)\n    {\n      if (!optimize)\n	leave_unknown_functions ();\n      stay_asleep = true;\n    }\n\n  if (symtab->dump_file)\n    fprintf (symtab->dump_file, "\\nRemoving unused symbols:");\n'))
 edit('gcc/cp/parser.cc',
      ('/* Parse an init-declarator.\n', '''/* In header mode: the main file has functions of headers from their names on, each with its new body.  */
 
@@ -1263,3 +1267,109 @@ keep_known_costs (known_costs *k)
 
 /* Wrapper around REGNO_OK_FOR_INDEX_P, to allow pseudo registers.  */
 '''))
+# With optimization, code from before the edit for functions that reach their passes as before.  See resident-reuse.cc.
+shutil.copy(here / 'resident-reuse.cc', tree / 'gcc/resident-reuse.cc')
+edit('gcc/Makefile.in', ('\tresource.o \\\n', '\tresident-reuse.o \\\n\tresource.o \\\n'))
+edit('gcc/cgraphunit.cc',
+     ('/* Expand function specified by node.  */\n', '/* Whether there is code for a function already, and what follows its code.  */\nbool (*function_begin_hook) (cgraph_node *);\nvoid (*function_end_hook) (cgraph_node *);\nvoid (*functions_done_hook) (void);\n\n/* Expand function specified by node.  */\n'),
+     ('  /* Perform all tree transforms and optimizations.  */\n\n  /* Signal the start of passes.  */\n  invoke_plugin_callbacks (PLUGIN_ALL_PASSES_START, NULL);\n\n  execute_pass_list (cfun, g->get_passes ()->all_passes);\n',
+      '  const bool there = function_begin_hook && function_begin_hook (this);\n\n  /* Perform all tree transforms and optimizations.  */\n\n  /* Signal the start of passes.  */\n  invoke_plugin_callbacks (PLUGIN_ALL_PASSES_START, NULL);\n\n  if (!there)\n    execute_pass_list (cfun, g->get_passes ()->all_passes);\n'),
+     ('  assemble_thunks_and_aliases ();\n  release_body ();\n}\n', '  if (!there)\n    assemble_thunks_and_aliases ();\n  if (function_end_hook)\n    function_end_hook (this);\n  release_body ();\n}\n'),
+     ('  timevar_stop (TV_CGRAPH_FUNC_EXPANSION);\n\n  output_variables ();\n', '  timevar_stop (TV_CGRAPH_FUNC_EXPANSION);\n  if (functions_done_hook)\n    functions_done_hook ();\n\n  output_variables ();\n'))
+edit('gcc/varasm.cc',
+     ('static GTY(()) int const_labelno;\n', """static GTY(()) int const_labelno;
+
+/* Each function has its own copies of the constants, and names all of its sections in full.  */
+
+static bool pieces;
+static vec<tree> piece_constants;
+static int piece_labels;
+static hashval_t const_hash_1 (const tree);
+
+/* A number for the name of EXP that does not depend on the functions before, as the order of some code depends on it.  */
+
+static int
+label_of_constant (tree exp)
+{
+  static hash_set<int_hash<int, -1, -2>> taken;
+  int n = 0x20000000 | (const_hash_1 (exp) & 0x1fffffff);
+  while (taken.add (n))
+    n = 0x20000000 | ((n + 1) & 0x1fffffff);
+  return n;
+}
+
+void
+varasm_new_piece (bool more)
+{
+  piece_labels = 0x10000000;
+  for (tree decl : piece_constants)
+    TREE_ASM_WRITTEN (decl) = TREE_ASM_WRITTEN (DECL_INITIAL (decl)) = 0;
+  piece_constants.truncate (0);
+  in_section = NULL;
+  pieces = more;
+}
+"""),
+     ('  labelno = const_labelno++;\n', '  labelno = pieces ? label_of_constant (exp) : const_labelno++;\n'),
+     ('  desc->labelno = const_labelno;\n', '  int &labelno = pieces ? piece_labels : const_labelno;\n  desc->labelno = labelno;\n'),
+     ('  ASM_GENERATE_INTERNAL_LABEL (label, "LC", const_labelno);\n  ++const_labelno;\n', '  ASM_GENERATE_INTERNAL_LABEL (label, "LC", labelno);\n  ++labelno;\n'),
+     ('  in_section = new_section;\n\n  switch (SECTION_STYLE (new_section))\n', '  in_section = new_section;\n  if (pieces)\n    new_section->common.flags &= ~SECTION_DECLARED;\n\n  switch (SECTION_STYLE (new_section))\n'),
+     ('  TREE_ASM_WRITTEN (decl) = TREE_ASM_WRITTEN (exp) = 1;\n', '  TREE_ASM_WRITTEN (decl) = TREE_ASM_WRITTEN (exp) = 1;\n  if (pieces)\n    piece_constants.safe_push (decl);\n'),
+     ('  pool = (targetm.use_blocks_for_constant_p (mode, x)\n', '  pool = (!pieces && targetm.use_blocks_for_constant_p (mode, x)\n'),
+     ('  if (!crtl->uses_const_pool && n_deferred_constants == 0)\n    return;\n', '  if (!pieces && !crtl->uses_const_pool && n_deferred_constants == 0)\n    return;\n'))
+# The type that a number of an alias set was made for.
+edit('gcc/alias.cc',
+     ('static GTY (()) vec<alias_set_entry *, va_gc> *alias_sets;\n', """static GTY (()) vec<alias_set_entry *, va_gc> *alias_sets;
+
+static GTY (()) vec<tree, va_gc> *alias_set_types;
+
+static void
+note_alias_set (alias_set_type set, tree type)
+{
+  if (set <= 0)
+    return;
+  if (vec_safe_length (alias_set_types) <= (unsigned) set)
+    vec_safe_grow_cleared (alias_set_types, set + 1);
+  if (!(*alias_set_types)[set])
+    (*alias_set_types)[set] = type;
+}
+
+tree
+type_of_alias_set (alias_set_type set)
+{
+  return set > 0 && (unsigned) set < vec_safe_length (alias_set_types) ? (*alias_set_types)[set] : NULL_TREE;
+}
+
+int
+number_of_alias_sets (void)
+{
+  return vec_safe_length (alias_set_types);
+}
+"""),
+     ('	      set = new_alias_set ();\n	      TYPE_ALIAS_SET (p) = set;\n', '	      set = new_alias_set ();\n	      TYPE_ALIAS_SET (p) = set;\n	      note_alias_set (set, p);\n'),
+     ('  TYPE_ALIAS_SET (t) = set;\n\n  /* If this is an aggregate type or a complex type, we must record any\n', '  TYPE_ALIAS_SET (t) = set;\n  note_alias_set (set, t);\n\n  /* If this is an aggregate type or a complex type, we must record any\n'))
+# What a function that need not compile again does to memory, for its callers.
+edit('gcc/ipa-modref.cc',
+     ('/* Called when a new function is inserted to callgraph late.  */\n\nvoid\nmodref_summaries::insert (', """/* The summary of NODE that later functions use; with FRESH a new one instead of it, or none.  */
+
+modref_summary *
+modref_summary_of (cgraph_node *node, int fresh)
+{
+  if (!optimization_summaries)
+    {
+      if (fresh <= 0)
+	return NULL;
+      optimization_summaries = modref_summaries::create_ggc (symtab);
+    }
+  if (!fresh)
+    return optimization_summaries->get (node);
+  optimization_summaries->remove (node);
+  return fresh > 0 ? optimization_summaries->get_create (node) : NULL;
+}
+
+/* Called when a new function is inserted to callgraph late.  */
+
+void
+modref_summaries::insert ("""))
+# The same for the whole file: if it is as before when the optimizations start, its object is too.
+edit('gcc/cgraphunit.cc',
+     ('void\nsymbol_table::compile (void)\n{\n  if (seen_error ())\n    return;\n', '/* Whether the object of an earlier compiler has what this file makes.  */\nbool (*symtab_unit_hook) (void);\n\nvoid\nsymbol_table::compile (void)\n{\n  if (seen_error () || (symtab_unit_hook && symtab_unit_hook ()))\n    return;\n'))

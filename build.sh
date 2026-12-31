@@ -140,7 +140,12 @@ if [ -z "$host$quick" ] && [ "$(cat "$work/profiled" 2> /dev/null)" != "$sum" ];
   mapfile -t sources < <(find absl/{strings,container,time,base,synchronization,hash,log,flags} -name '*.cc' | grep -vE 'test|benchmark|mock|main|_win' | sort)
   GCCPLUS_CC1=$work/gcc-build/gcc/cc1plus "$prefix/bin/gccplus" -once -j "$jobs" -objdir "$work/train" -o "$work/train/absl.so" -- -std=c++20 -O0 -fPIC -shared -w -I. "${sources[@]}" > "$work/train.log" 2>&1 \
     || { tail -20 "$work/train.log"; exit 1; }
-  printf '%s\n' "${sources[@]}" | awk 'NR % 4 == 1' | xargs -P "$jobs" -I{} "$own/bin/g++" "-B$work/gcc-build/gcc/" -std=c++20 -O2 -S -w -I. {} -o /dev/null
+  # Optimized code takes other paths, and most of the time.
+  for level in -O2 -O3; do
+    if [ $level = -O2 ]; then some=("${sources[@]}"); else mapfile -t some < <(printf '%s\n' "${sources[@]}" | awk 'NR % 3 == 1'); fi
+    GCCPLUS_CC1=$work/gcc-build/gcc/cc1plus "$prefix/bin/gccplus" -once -j "$jobs" -objdir "$work/train/$level" -o "$work/train/absl$level.so" -- -std=c++20 $level -fPIC -shared -w -I. "${some[@]}" >> "$work/train.log" 2>&1 \
+      || { tail -20 "$work/train.log"; exit 1; }
+  done
   cd "$work"; n=$(find gcc-build -name '*.gcda' | wc -l); [ "$n" -gt 300 ] || { echo "only $n profiles"; exit 1; }
   say "GCC with a profile 2 of 2"
   again "-flto=$jobs" -fno-fat-lto-objects -fprofile-use -fprofile-correction -Wno-missing-profile -Wno-coverage-mismatch -Wno-error

@@ -1,5 +1,5 @@
 """Random edits of two files with every kind of function. After each, the program must print what the one from GCC prints.
-Usage: 11-random-edits.py [edits] [seed]"""
+Usage: 11-random-edits.py [edits] [seed] [level, such as -O3]"""
 import os, random, re, subprocess, sys, tempfile, time
 W = os.environ.get('W', '/root/gccplus')
 package = os.environ.get('PACKAGE') # the folder of an installed package
@@ -9,7 +9,10 @@ if package:
 else:
     env = dict(os.environ, PATH=W + '/stock/bin:' + os.environ['PATH'], LD_LIBRARY_PATH=W + '/stock/lib64', GCCPLUS_CC1=os.environ.get('GCCPLUS_CC1', W + '/b-dev/gcc/cc1plus'))
 count, seed = int(sys.argv[1]) if len(sys.argv) > 1 else 25, int(sys.argv[2]) if len(sys.argv) > 2 else 1
-crashes = 0
+level = sys.argv[3] if len(sys.argv) > 3 else '-O0'
+crashes = reused = 0
+if level != '-O0':
+    env['GCCPLUS_TIMES'] = '1'
 rnd = random.Random(seed)
 H = '''#pragma once
 #include <algorithm>
@@ -135,14 +138,15 @@ for step in range(count + 1):
             time.sleep(rnd.random() * 0.2)
         write(name, text[name])
     # both compile at the same time, as the time does not matter here
-    g = subprocess.Popen('for f in a b main; do g++ -std=c++20 -c $f.cc & done; wait; g++ -o want a.o b.o main.o', shell=True, env=env, stderr=subprocess.PIPE)
-    r = subprocess.run([W + '/gccplus', '-v', '-o', 'got', '--', '-std=c++20', 'main.cc', 'a.cc', 'b.cc'], env=env, capture_output=True, text=True, timeout=60)
+    g = subprocess.Popen(f'for f in a b main; do g++ -std=c++20 {level} -c $f.cc & done; wait; g++ -o want a.o b.o main.o', shell=True, env=env, stderr=subprocess.PIPE)
+    r = subprocess.run([W + '/gccplus', '-v', '-o', 'got', '--', '-std=c++20', level, 'main.cc', 'a.cc', 'b.cc'], env=env, capture_output=True, text=True, timeout=60)
     crashes += (r.stdout + r.stderr).count('internal compiler error') # the file compiled again without shared headers
     e = g.communicate()[1].decode()
     if g.returncode:
         sys.exit(f'the test program does not compile: {what}\n{e[:600]}')
     want, got = (subprocess.run(['./' + p], env=env, capture_output=True, text=True).stdout if os.path.exists(p) else '' for p in ('want', 'got'))
     parts += 'only functions of' in r.stderr and 'headers' not in r.stderr.split('only functions of')[1][:12]
+    reused += sum(map(int, re.findall(r'functions: (\d+) as before', r.stderr)))
     headers += bool(re.search(r'only functions of \d+ headers', r.stderr))
     if 'WHY' in os.environ:
         print(what, re.findall(r'whole file: .*|only functions.*|error: .*', r.stderr), flush=True)
@@ -152,4 +156,4 @@ for step in range(count + 1):
         if bad > 3:
             break
 subprocess.run([W + '/gccplus', '-stop'], env=env)
-print(f'seed {seed}: {step} edits, {parts} in function mode, {headers} in header mode, {bad} wrong' + (f', {crashes} CRASHES' if crashes else ''))
+print(f'seed {seed}: {step} edits, {parts} in function mode, {headers} in header mode, {bad} wrong' + (f', {reused} functions as before' if reused else '') + (f', {crashes} CRASHES' if crashes else ''))

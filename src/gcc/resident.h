@@ -14,6 +14,9 @@ extern void resident_init (void);
 extern bool resident_step (void);
 /* Whether a template function is not needed here, as another object has it.  */
 extern bool resident_skip (tree);
+/* This file defines a function that is instantiated already.  */
+extern void resident_instantiated_before (tree);
+extern const char *resident_template_name (tree);
 /* Writes the include graph and waits for the assembler.  */
 extern void resident_finish (void);
 
@@ -38,6 +41,12 @@ extern void resident_check_name (tree, tree);
 /* After the new body is parsed.  */
 extern void resident_check_body (tree);
 extern void whole_file (const char *) ATTRIBUTE_NORETURN;
+/* With optimization: code of an earlier compiler for functions that are as before, from the file at this place.  */
+extern void resident_reuse_init (const char *);
+extern void resident_reuse_finish (void);
+extern bool resident_test_switch (const char *);
+/* A key for all of the file, before the optimizations.  WARNINGS is their number up to there.  */
+extern bool resident_reuse_unit (uint64_t *, int *warnings);
 /* Before the call graph is analyzed.  */
 extern void resident_prepare_symbols (void);
 

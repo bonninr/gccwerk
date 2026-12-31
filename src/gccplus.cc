@@ -166,6 +166,8 @@ struct File {
   unsigned needs_of = 0;       // the state of the include graph that they are from, 0 if not known
   vector<string> notes;        // headers that it includes itself
   std::set<string> shared;     // those of the layers that it needs, as the layers spell them
+  int layer = 0;               // where it started the first time, see layer_of
+  uint64_t includes = 0;       // its first #include lines
   bool plain = false;          // compiles without the shared headers
   bool built = false;
   uint64_t headers = 0;        // the part of the key for what it includes
@@ -746,16 +748,25 @@ static uint64_t key_of_headers(File &f) {
 
 static uint64_t key_with_headers(File &f) { return hash("source", key_of(f.path) ^ key_of_headers(f) * 31); }
 
-// Gives back what these files emit. The next file that needs it claims it.
-static constexpr uint64_t since_edit = 0x800000; // see resident.cc
-static void leave_claims(const vector<size_t> &files) {
+// Gives back what these files emit. The next file that needs it claims it. With RESERVE, each file has the first right to what
+// it had: with optimization, the same functions then get the same code, see resident-reuse.cc.
+static constexpr uint64_t since_edit = 0x800000, too_large = 0x400000, reserved = 0x200000, owner = 0xffffff & ~too_large & ~reserved; // see resident.cc
+static bool any_reserved = false;
+static void leave_claims(const vector<size_t> &files, bool reserve = false) {
+  if (reserve) any_reserved = true;
   std::unordered_set<uint64_t> all;
   for (size_t i : files) {
     all.insert((i + 1) | since_edit);
     if (!g.files[i].keep) all.insert(i + 1);
   }
   for (size_t k = 0; k < g.slots; ++k)
-    if (uint64_t c = g.claims[k]; (c & 0xffffff) && all.count(c & 0xffffff)) g.claims[k] = c & ~uint64_t(0xffffff);
+    if (uint64_t c = g.claims[k]; (c & owner) && all.count(c & owner)) g.claims[k] = reserve ? c | reserved : c & ~owner & ~reserved;
+}
+// What the files did not take again is free.
+static void end_reserved() {
+  if (!std::exchange(any_reserved, false)) return;
+  for (size_t k = 0; k < g.slots; ++k)
+    if (uint64_t c = g.claims[k]; c & reserved) g.claims[k] = c & ~owner & ~reserved;
 }
 
 // Makes the object from before an edit into one that has only its functions from headers. The new object has all the others,
@@ -1008,9 +1019,49 @@ static Jobs prepare_jobs(vector<size_t> todo, bool whole, bool background) {
       }
     } else if (f.keep) f.keep = f.base || (f.base = make_base(i));
   }
-  leave_claims(todo);
+  leave_claims(todo, g.optimised && !whole && todo.size() > 1);
   Jobs r;
   r.todo = std::move(todo), r.begun.resize(r.todo.size()), r.background = background;
+  return r;
+}
+static Jobs *early = nullptr;
+
+// Which file has which function, and where each file starts: for the next server, so that files get the same code again.
+static uint64_t owners_mark() {
+  uint64_t h = hash("owners 1");
+  for (auto &a : g.flags) h = hash(a, h);
+  for (auto &f : g.files) h = hash(f.path, h);
+  return h;
+}
+static void save_owners() {
+  if (!g.optimised || g.exact) return;
+  vector<uint64_t> all{owners_mark(), g.files.size()};
+  for (auto &f : g.files) all.push_back(f.layer), all.push_back(f.includes);
+  for (size_t k = 0; k < g.slots; ++k)
+    if (g.claims[k]) all.push_back(k), all.push_back(g.claims[k]);
+  const string path = g.objdir + "/owners";
+  write_file(path + ".new", string(reinterpret_cast<const char *>(all.data()), all.size() * 8)), rename((path + ".new").c_str(), path.c_str());
+}
+static void load_owners() {
+  string text;
+  if (!g.optimised || g.exact || !read_file(g.objdir + "/owners", text) || text.size() < 16) return;
+  vector<uint64_t> all(text.size() / 8);
+  memcpy(all.data(), text.data(), all.size() * 8);
+  const size_t n = all[1], start = 2 + 2 * n;
+  if (all[0] != owners_mark() || n != g.files.size() || all.size() < start) return;
+  for (size_t i = 0; i < n; ++i) g.files[i].layer = int(all[2 + 2 * i]), g.files[i].includes = all[3 + 2 * i];
+  for (size_t i = start; i + 1 < all.size(); i += 2)
+    if (all[i] < g.slots) g.claims[all[i]] = all[i + 1] & owner ? all[i + 1] | reserved : all[i + 1];
+  any_reserved = true;
+}
+
+// The first layer that has all shared headers of a file. With optimization a file always starts there: headers that it does not
+// include can have variables with constructors, and more functions in a file change what GCC inlines, see resident-reuse.cc.
+static int layer_of(const File &f) {
+  int r = 0;
+  for (auto &h : f.shared)
+    for (int k = int(g.layers.size()) - 1; k > r; --k)
+      if (auto &own = g.layers[k].headers; std::find(own.begin(), own.end(), h) != own.end()) r = k;
   return r;
 }
 static void start_job(Jobs &jobs, size_t place, int layer) {
@@ -1021,6 +1072,16 @@ static void start_job(Jobs &jobs, size_t place, int layer) {
   static unsigned number = 0;
   f.made = object(i, format(".new%u.o", ++number).c_str()); // a compiler that was stopped can still write to its own
   if (!f.try_part) read_file(f.path, f.reads);
+  if (g.optimised && layer > 0) {
+    uint64_t includes = 1;
+    for (size_t at = 0; (at = f.reads.find("#include", at)) != f.reads.npos;) {
+      const size_t e = std::min(f.reads.find('\n', at), f.reads.size());
+      includes = hash(string_view(f.reads).substr(at, e - at), includes), at = e;
+    }
+    if (!f.includes) f.includes = includes;
+    if (f.includes == includes) layer = std::min(layer, f.layer ? f.layer : layer_of(f));
+    if (f.includes == includes) f.layer = layer;
+  }
   if (layer < 0 || f.plain || (f.plain = misfit(f)) ||
       !ask(layer, {f.try_part ? "F" : f.keep ? "K" : "C", std::to_string(i), f.path, f.made, object(i, ".log"), object(i, ".notes"), f.try_part ? f.edits : "", object(i, ".names"), g.bodies ? g.objdir + "/bodies.txt" : ""}))
     jobs.plain.push_back(i);
@@ -1159,7 +1220,6 @@ static void measure_reach() {
   }
 }
 
-static Jobs *early = nullptr;
 // While the layers after this one load: files that need none of their headers, and those that fit no shared headers.
 static void start_early(int layer) {
   if (!early || g.pending.empty()) return;
@@ -1183,7 +1243,7 @@ static void start_early(int layer) {
   while (active(*early) + 1 < g.jobs) {
     size_t best = early->todo.size(), least = most;
     for (size_t p = 0; p < early->todo.size(); ++p) {
-      if (early->begun[p]) continue;
+      if (early->begun[p] || g.files[early->todo[p]].layer > layer) continue;
       size_t own = 0;
       for (int n : reach.of_file[early->todo[p]]) if (!reach.loaded[n]) own += reach.size[n];
       if (own < least) best = p, least = own;
@@ -1224,6 +1284,7 @@ static bool compile(vector<size_t> todo, bool whole = false, bool background = f
     for (int j = 0; j <= k; ++j)
       if (string m; all[j].revents && hear(j, m, 0)) finish_job(jobs, m);
   }
+  end_reserved();
   return background ? !jobs.stopped && jobs.plain.empty() : jobs.good;
 }
 
@@ -1273,7 +1334,7 @@ static void new_bodies(const std::unordered_map<string, uint64_t> &loaded, bool 
     const string at = g.objdir + "/bodies";
     if (good) {
       for (size_t n = 0; n < g.slots; ++n)
-        if (uint64_t c = g.claims[n]; (c & (since_edit - 1)) == me + 1) g.claims[n] = c & ~uint64_t(0xffffff);
+        if (uint64_t c = g.claims[n]; (c & (reserved - 1)) == me + 1) g.claims[n] = c & ~owner & ~reserved;
       write_file(at + ".txt", list);
       good = ask(k, {"B", std::to_string(me), at + ".cc", at + ".new.o", at + ".log", at + ".notes", at + ".txt"});
     }
@@ -1389,6 +1450,7 @@ static bool build() {
   if (g.files.empty()) {
     for (auto &s : g.sources) g.files.push_back({}), g.files.back().path = s;
     choose_headers();
+    load_owners();
     vector<size_t> all(g.files.size());
     std::iota(all.begin(), all.end(), size_t(0));
     first = prepare_jobs(std::move(all), false, false), early = &first;
@@ -1547,10 +1609,14 @@ int main(int argc, char **argv) {
   if (!g.stop && g.sources.empty()) return fprintf(stderr, "usage: gccplus [-j N] [-o app] [-objdir DIR] [-v] [-once] [-fresh] [-exact] [-identical] -- <g++ flags> a.cc b.cc ... [libraries]\n"), 2;
   if (const char *f = g.identical ? identical::unsupported() : nullptr) return fprintf(stderr, "gccplus: -identical does not support %s\n", f), 2;
   fs::create_directories(g.objdir);
+  if (g.fresh) // also no code from before
+    for (auto &f : fs::directory_iterator(g.objdir))
+      if (const string n = f.path().filename(); n == "owners" || n.ends_with(".functions") || n.ends_with(".unit") || n.ends_with(".small")) unlink(f.path().c_str());
   if (g.once) {
     prepare();
     bool ok = g.identical ? identical::build() : build();
     fputs(g.say.c_str(), stderr);
+    if (ok && !g.identical) save_owners();
     drop_layers(0);
     return !ok;
   }
@@ -1597,6 +1663,6 @@ int main(int argc, char **argv) {
     bool ok = g.identical ? identical::build() : build();
     send_all(c, (ok ? "0" : "1") + g.say), close(c);
     if (g.identical) identical::prepare();
-    else if (ok) refresh();
+    else if (ok) save_owners(), refresh();
   }
 }

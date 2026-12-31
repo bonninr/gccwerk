@@ -15,6 +15,9 @@
 #include "config.h"
 #include "system.h"
 #include "coretypes.h"
+#include "backend.h"
+#include "tree.h"
+#include "gimple.h"
 #include "tm.h"
 #include "cp-tree.h"
 #include "c-family/c-common.h"
@@ -28,6 +31,8 @@
 #include "stringpool.h"
 #include "stor-layout.h"
 #include "attribs.h"
+#include "gimple-iterator.h"
+#include "ssa.h"
 #include "cpplib.h"
 #include "resident.h"
 #include <sys/mman.h>
@@ -45,6 +50,10 @@ extern "C" void __gcov_reset (void) __attribute__ ((weak));
 extern void (*cpp_included_hook) (const char *from, const char *to);
 extern bool (*symtab_elsewhere_hook) (symtab_node *);
 extern void (*symtab_prepare_hook) (void);
+extern void (*symtab_optimized_hook) (void);
+extern bool (*symtab_unit_hook) (void);
+extern void symtab_wake_1 (symtab_node *);
+static void leave_to_others (vec<symtab_node *> &);
 extern void symtab_wake_all (void);
 extern void (*compiled_hook) (void);
 extern tree cdtor_comdat_group (tree, tree);
@@ -66,12 +75,13 @@ static pid_t assembler = 0;
 /* One word for each shared function: 40 bits of the hash of its name, and the file that emits it.  The table is in
    memory that the server created.  */
 static uint64_t *claims;
+static const bool trace_reuse = getenv ("GCCPLUS_TRACE_REUSE");
 static size_t claim_slots;
 
 /* With GCCPLUS_TIMES, the processor time in ms at the end of each phase goes to the log of the file.  */
-static double phase[4];
+static double phase[5];
 /* Functions that this file emits, that it leaves to others, and that it did not even instantiate.  */
-static int kept = 0, given = 0, skipped = 0;
+static int kept = 0, given = 0, skipped = 0, given_late = 0;
 
 static double
 processor_time (void)
@@ -132,6 +142,11 @@ hash_name (const char *s)
 /* The low 24 bits of a claim are the file + 1.  This bit is set if the file has the function since its last edit only, and
    not in the object from before it (see keep_mode).  */
 const uint64_t since_edit = 0x800000;
+/* With optimization, this bit is set for a function that is too large to be inlined, so that a file needs only its
+   declaration.  */
+const uint64_t too_large = 0x400000;
+/* This bit is set while files compile again.  The file that had the function gets it, if it still needs it.  */
+const uint64_t reserved = 0x200000;
 /* After an edit of the source file alone: its object from before the edit stays in the program for the functions that
    come from headers, and this compiler makes the rest.  */
 static bool keep_mode = false;
@@ -177,6 +192,29 @@ resident_edited (tree decl)
   if (!decl || decl == error_mark_node || TREE_CODE (decl) != FUNCTION_DECL)
     whole_file ("no function");
   edited.safe_push (decl);
+}
+
+/* The mangled name of the type that the TYPE_DECL N declares if a template makes it, as its own name has no arguments,
+   or if it is a lambda.  */
+const char *
+resident_template_name (tree n)
+{
+  tree t = TREE_CODE (n) == TYPE_DECL ? TREE_TYPE (n) : NULL_TREE;
+  if (!t || !CLASS_TYPE_P (t) || uses_template_parms (t))
+    return NULL;
+  if (!CLASSTYPE_TEMPLATE_INFO (t) && !LAMBDA_TYPE_P (t))
+    return NULL;
+  return mangle_type_string (TYPE_MAIN_VARIANT (t));
+}
+
+
+/* An explicit instantiation defines DECL, but a layer has instantiated it already: as extern, or for any file that uses it.
+   Its variants and thunks are made for that.  */
+void
+resident_instantiated_before (tree decl)
+{
+  if (unit >= 0 && TREE_CODE (decl) == FUNCTION_DECL)
+    whole_file ("an explicit instantiation of what the headers use");
 }
 
 static bool
@@ -327,23 +365,217 @@ claimed_elsewhere (tree decl, const char *name, bool claim)
   if (!claims)
     return false;
   const uint64_t h = hash_name (name), key = h >> 24 << 24, self = unit + 1;
-  const uint64_t mine = key | self | (keep_mode ? since_edit : 0);
+  const uint64_t mine = key | self | (keep_mode ? since_edit : 0), number = reserved - 1;
   for (size_t i = h & (claim_slots - 1), n = 0; n < 64; i = (i + 1) & (claim_slots - 1), n++)
     {
       uint64_t old = __atomic_load_n (&claims[i], __ATOMIC_ACQUIRE);
-      if (!old || (old >> 24 == key >> 24 && !(old & 0xffffff))) /* free, or its file was compiled again */
+      if (!old || (old >> 24 == key >> 24 && !(old & number))) /* free, or its file was compiled again */
 	{
-	  if (!claim || __atomic_compare_exchange_n (&claims[i], &old, mine, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+	  if (!claim || __atomic_compare_exchange_n (&claims[i], &old, mine | (old & too_large), false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
 	    return false;
+	}
+      if (old >> 24 == key >> 24 && (old & reserved) && (old & number) == self)
+	{
+	  if (claim)
+	    __atomic_store_n (&claims[i], mine | (old & too_large), __ATOMIC_RELEASE);
+	  return false;
 	}
       if (old >> 24 == key >> 24)
 	{
-	  if ((old & (since_edit - 1)) != self)
+	  if ((old & number) != self)
 	    return !keep_mode || !touches_main (decl);
 	  return keep_mode && !(old & since_edit) && !touches_main (decl);
 	}
     }
   return false;
+}
+
+/* Whether a file found NAME too large to be inlined.  With SET, this one did.  */
+static bool
+known_large (const char *name, bool set = false)
+{
+  if (!claims)
+    return false;
+  const uint64_t h = hash_name (name), key = h >> 24;
+  for (size_t i = h & (claim_slots - 1), n = 0; n < 64; i = (i + 1) & (claim_slots - 1), n++)
+    {
+      uint64_t old = __atomic_load_n (&claims[i], __ATOMIC_ACQUIRE);
+      if (!old)
+	return false;
+      if (old >> 24 == key)
+	{
+	  if (set && !(old & too_large))
+	    __atomic_fetch_or (&claims[i], too_large, __ATOMIC_ACQ_REL);
+	  return set || (old & too_large);
+	}
+    }
+  return false;
+}
+
+/* Files learn from each other which functions are too large, so an earlier file can have the body of one that a later file
+   does without.  After an edit each file decides as before, so that its functions get the same code, see
+   resident-reuse.cc.  */
+typedef hash_set<int_hash<uint64_t, 0, 1>> hashes;
+static hashes *was_small, *is_small;
+
+static bool
+large_for_this_file (const char *name)
+{
+  const uint64_t h = hash_name (name) | 2;
+  if ((was_small && was_small->contains (h)) || !known_large (name))
+    {
+      if (!is_small)
+	is_small = new hashes;
+      is_small->add (h);
+      return false;
+    }
+  return true;
+}
+
+static void
+read_small (void)
+{
+  if (!optimize)
+    return;
+  if (FILE *f = fopen (concat (nothrow_path, ".small", NULL), "r"))
+    {
+      was_small = new hashes;
+      uint64_t all[512];
+      for (size_t n; (n = fread (all, 8, 512, f));)
+	for (size_t i = 0; i < n; i++)
+	  was_small->add (all[i]);
+      fclose (f);
+    }
+}
+
+static void
+write_small (void)
+{
+  if (!optimize || !is_small)
+    return;
+  if (FILE *f = fopen (concat (nothrow_path, ".small", NULL), "w"))
+    {
+      for (uint64_t h : *is_small)
+	fwrite (&h, 8, 1, f);
+      fclose (f);
+    }
+}
+
+static void share_rest (void);
+static char *read_text (const char *, size_t *);
+
+/* With optimization: what the object of this file was made from, and the functions of headers that it has for other files
+   and that it takes from them.  */
+struct unit_head
+{
+  char mark[8];
+  uint64_t key[2], object[4];
+  uint32_t kept, given;
+};
+static unit_head this_unit;
+static bool unit_known, unit_same, unit_checked;
+static int unit_warnings;
+static vec<const char *> late_kept, late_given;
+static char *object_path;
+
+static bool
+identify (const char *path, uint64_t *id)
+{
+  struct stat s;
+  if (stat (path, &s))
+    return false;
+  id[0] = s.st_ino, id[1] = s.st_size, id[2] = s.st_mtim.tv_sec, id[3] = s.st_mtim.tv_nsec;
+  return true;
+}
+
+/* The object that is there: NAME.o for NAME.log.nothrow.  */
+static char *
+object_there (void)
+{
+  char *path = xstrdup (nothrow_path);
+  strcpy (path + strlen (path) - strlen (".log.nothrow"), ".o");
+  return path;
+}
+
+/* Whether the object from before the edit is what the optimizations would make again.  */
+static bool
+as_before (void)
+{
+  if (unit < 0 || resident_function_mode || resident_bodies_mode || keep_mode || seen_error ())
+    return false;
+  const double start = phase[0] ? processor_time () : 0;
+  memcpy (this_unit.mark, "gccunit", 8);
+  unit_known = resident_reuse_unit (this_unit.key, &unit_warnings);
+  unit_head old;
+  uint64_t id[4];
+  bool same = false;
+  if (FILE *f = unit_known ? fopen (concat (nothrow_path, ".unit", NULL), "r") : NULL)
+    {
+      same = fread (&old, sizeof old, 1, f) == 1 && !memcmp (old.mark, this_unit.mark, 8) && !memcmp (old.key, this_unit.key, 16)
+	     && identify (object_there (), id) && !memcmp (id, old.object, sizeof id) && (claims || !(old.kept + old.given));
+      /* What it takes from other files must still be there.  The names of those come first.  */
+      char *name = NULL;
+      size_t room = 0;
+      for (unsigned i = 0; same && i < old.given + old.kept; i++)
+	if (getdelim (&name, &room, 0, f) < 0 || (!claimed_elsewhere (NULL_TREE, name, true) && i < old.given))
+	  same = false;
+      free (name);
+      fclose (f);
+    }
+  if (phase[0])
+    fprintf (stderr, "unit: %s, key %.0f ms\n", same ? "as before" : unit_known ? "changed" : "no key", processor_time () - start);
+  unit_checked = same && resident_test_switch ("GCCPLUS_CHECK_REUSE");
+  unit_same = same && !unit_checked && !resident_test_switch ("GCCPLUS_NO_UNIT");
+  return unit_same;
+}
+
+/* After the assembler.  */
+static void
+finish_unit (void)
+{
+  if (unit_same)
+    {
+      unlink (object_path);
+      if (link (object_there (), object_path))
+	fatal_error (UNKNOWN_LOCATION, "cannot make %qs: %m", object_path);
+      return;
+    }
+  if (unit_checked)
+    {
+      size_t a, b;
+      const char *was = read_text (object_there (), &a), *is = read_text (object_path, &b);
+      if (a != b || memcmp (was, is, a))
+	{
+	  fprintf (stderr, "gccplus: other object for the same key: %s\n", object_path);
+	  if (const char *dir = getenv ("GCCPLUS_CHECK_REUSE"); *dir == '/')
+	    if (link (object_there (), concat (dir, "/", lbasename (object_path), ".was", NULL))
+		|| link (object_path, concat (dir, "/", lbasename (object_path), ".is", NULL)))
+	      fprintf (stderr, "gccplus: cannot keep them\n");
+	}
+    }
+  const char *path = concat (nothrow_path, ".unit", NULL);
+  FILE *f = NULL;
+  if (!unit_known || seen_error () || unit_warnings != errorcount + warningcount + werrorcount
+      || !identify (object_path, this_unit.object) || !(f = fopen (path, "w")))
+    {
+      unlink (path);
+      return;
+    }
+  this_unit.kept = late_kept.length (), this_unit.given = late_given.length ();
+  fwrite (&this_unit, sizeof this_unit, 1, f);
+  for (const char *name : late_given)
+    fwrite (name, 1, strlen (name) + 1, f);
+  for (const char *name : late_kept)
+    fwrite (name, 1, strlen (name) + 1, f);
+  fclose (f);
+}
+
+static void
+whole_file_optimized (void)
+{
+  share_rest ();
+  if (unit >= 0 && !seen_error ())
+    resident_reuse_init (concat (nothrow_path, ".functions", NULL));
 }
 
 static void
@@ -352,6 +584,8 @@ make_external (tree decl)
   DECL_COMDAT (decl) = 0;
   DECL_WEAK (decl) = 0;
   DECL_EXTERNAL (decl) = 1;
+  if (!DECL_LANG_SPECIFIC (decl)) /* made by an optimization */
+    return;
   DECL_NOT_REALLY_EXTERN (decl) = 0;
   DECL_INTERFACE_KNOWN (decl) = 1;
 }
@@ -366,7 +600,7 @@ resident_skip (tree decl)
   static const bool show = getenv ("GCCPLUS_PENDING");
   if (show && decl && DECL_P (decl))
     fprintf (stderr, "pending unit %d eof %d explicit %d known %d initial %d: %s\n", unit, at_eof, DECL_LANG_SPECIFIC (decl) && DECL_TEMPLATE_INFO (decl) && DECL_EXPLICIT_INSTANTIATION (decl), DECL_INTERFACE_KNOWN (decl), DECL_INITIAL (decl) != NULL_TREE, IDENTIFIER_POINTER (DECL_ASSEMBLER_NAME (decl)));
-  if (unit < 0 || !claims || optimize || seen_error () || !at_eof || !decl || TREE_CODE (decl) != FUNCTION_DECL
+  if (unit < 0 || !claims || seen_error () || !at_eof || !decl || TREE_CODE (decl) != FUNCTION_DECL
       || !DECL_TEMPLOID_INSTANTIATION (decl)
       || (!resident_function_mode && (DECL_EXPLICIT_INSTANTIATION (decl) || DECL_INTERFACE_KNOWN (decl)))
       || !TREE_PUBLIC (decl) || DECL_IMMEDIATE_FUNCTION_P (decl) || undeduced_auto_decl (decl)
@@ -375,6 +609,8 @@ resident_skip (tree decl)
   tree clone;
   if (!DECL_MAYBE_IN_CHARGE_CDTOR_P (decl))
     {
+      if (optimize && !large_for_this_file (IDENTIFIER_POINTER (DECL_ASSEMBLER_NAME (decl))))
+	return false;
       if (!claimed_elsewhere (decl, IDENTIFIER_POINTER (DECL_ASSEMBLER_NAME (decl)), false))
 	return false;
       make_external (decl);
@@ -389,6 +625,8 @@ resident_skip (tree decl)
     else if (DECL_NAME (clone) == base_ctor_identifier || DECL_NAME (clone) == base_dtor_identifier)
       base = clone;
   if (!complete || !base)
+    return false;
+  if (optimize && !large_for_this_file (IDENTIFIER_POINTER (cdtor_comdat_group (complete, base))))
     return false;
   if (!claimed_elsewhere (decl, IDENTIFIER_POINTER (cdtor_comdat_group (complete, base)), false))
     FOR_EACH_CLONE (clone, decl)
@@ -415,6 +653,31 @@ rename_symbol (tree decl, bool new_code)
   DECL_VISIBILITY_SPECIFIED (decl) = 1;
   if (DECL_RTL_SET_P (decl))
     SET_DECL_RTL (decl, NULL);
+}
+
+
+static int
+limit_of (const char *variable, int usual)
+{
+  const char *s = getenv (variable);
+  return s ? atoi (s) : usual;
+}
+
+static tree
+count_tree (tree *, int *, void *left)
+{
+  return --*(int *) left < 0 ? integer_zero_node : NULL_TREE;
+}
+
+/* Whether nobody will inline FN, by the size of its body before all optimizations.  */
+static bool
+large_body (tree fn)
+{
+  static const int most = limit_of ("GCCPLUS_LARGE", 600);
+  if (DECL_DISREGARD_INLINE_LIMITS (fn))
+    return false;
+  int left = most;
+  return DECL_SAVED_TREE (fn) && cp_walk_tree (&DECL_SAVED_TREE (fn), count_tree, &left, NULL);
 }
 
 /* For a function that something here uses: whether another file emits it.  Turns it and its group into declarations then.  */
@@ -459,20 +722,141 @@ emitted_elsewhere (symtab_node *symbol)
     if (n->aux || n->force_output || TREE_CODE (n->decl) != FUNCTION_DECL
 	|| lookup_attribute ("always_inline", DECL_ATTRIBUTES (n->decl)))
       return false;
+  /* A file that uses a small function gets its body, so that it can inline it.  See share_rest for the others.  */
+  if (optimize)
+    {
+      bool large = false;
+      for (symtab_node *n : all)
+	large = large || large_body (n->decl);
+      large = large || large_for_this_file (IDENTIFIER_POINTER (group));
+      if (!large)
+	return false;
+    }
   const char *own = resident_function_mode ? IDENTIFIER_POINTER (DECL_ASSEMBLER_NAME (decl)) : NULL;
   if (!(own && old_has (own) && !touches_main (decl)) && !claimed_elsewhere (decl, IDENTIFIER_POINTER (group), true))
     {
       /* Other files rely on it now, also if the call here turns out to be dead.  */
       node->force_output = true;
       kept++;
+      if (optimize)
+	known_large (IDENTIFIER_POINTER (group), true);
+      if (trace_reuse)
+	fprintf (stderr, "kept %s\n", IDENTIFIER_POINTER (group));
       return false;
     }
   given++;
+  if (trace_reuse)
+    fprintf (stderr, "given %s\n", IDENTIFIER_POINTER (group));
+  leave_to_others (all);
+  return true;
+}
+
+/* After inlining: of the shared functions that are still called, one file writes each.  */
+static void
+share_rest (void)
+{
+  if (phase[0])
+    phase[3] = processor_time ();
+  static const bool on = !getenv ("GCCPLUS_KEEP_SMALL");
+  if (unit < 0 || !claims || !optimize || resident_function_mode || resident_bodies_mode || seen_error () || !on)
+    return;
+  static const int most = limit_of ("GCCPLUS_LARGE_CLEAN", 250);
+  hash_set<symtab_node *> seen;
+  auto_vec<symtab_node *, 64> work;
+  auto add = [&] (symtab_node *n) { if (!seen.add (n)) work.safe_push (n); };
+  symtab_node *node;
+  FOR_EACH_SYMBOL (node)
+    if (node->definition && !DECL_EXTERNAL (node->decl)
+	&& (node->force_output || node->forced_by_abi || node->ref_by_asm || node->no_reorder || DECL_PRESERVE_P (node->decl)
+	    || (TREE_PUBLIC (node->decl) && !DECL_COMDAT (node->decl))
+	    || (TREE_CODE (node->decl) == FUNCTION_DECL
+		&& (DECL_STATIC_CONSTRUCTOR (node->decl) || DECL_STATIC_DESTRUCTOR (node->decl)))))
+      add (node);
+  auto_vec<symtab_node *, 64> gone;
+  while (work.length ())
+    {
+      node = work.pop ();
+      if (!node->definition || (DECL_EXTERNAL (node->decl) && !is_a<cgraph_node *> (node)))
+	continue;
+      cgraph_node *f = dyn_cast<cgraph_node *> (node);
+      if (f && !f->inlined_to)
+	{
+	  if (DECL_EXTERNAL (f->decl))
+	    continue;
+	  auto_vec<symtab_node *, 8> all;
+	  all.safe_push (f);
+	  if (f->same_comdat_group)
+	    for (symtab_node *n = f->same_comdat_group; n != f; n = n->same_comdat_group)
+	      all.safe_push (n);
+	  tree group = f->get_comdat_group_id ();
+	  bool can = group && DECL_COMDAT (f->decl);
+	  for (symtab_node *n : all)
+	    can = can && !n->force_output && TREE_CODE (n->decl) == FUNCTION_DECL
+		  && !lookup_attribute ("always_inline", DECL_ATTRIBUTES (n->decl));
+	  if (can)
+	    {
+	      const bool elsewhere = claimed_elsewhere (f->decl, IDENTIFIER_POINTER (group), true);
+	      int size = 0;
+	      if (!elsewhere)
+		for (symtab_node *n : all)
+		  if (function *body = DECL_STRUCT_FUNCTION (n->decl); body && body->cfg)
+		    {
+		      basic_block bb;
+		      FOR_EACH_BB_FN (bb, body)
+			for (gimple_stmt_iterator i = gsi_start_nondebug_bb (bb); !gsi_end_p (i); gsi_next_nondebug (&i))
+			  size++;
+		    }
+	      if (size > most)
+		known_large (IDENTIFIER_POINTER (group), true);
+	      for (symtab_node *n : all)
+		{
+		  seen.add (n);
+		  if (elsewhere)
+		    gone.safe_push (n);
+		  else
+		    {
+		      n->force_output = true;
+		      if (n != f)
+			work.safe_push (n);
+		    }
+		}
+	      if (elsewhere)
+		{
+		  given_late++;
+		  late_given.safe_push (IDENTIFIER_POINTER (group));
+		  continue;
+		}
+	      kept++;
+	      late_kept.safe_push (IDENTIFIER_POINTER (group));
+	    }
+	  else
+	    for (symtab_node *n : all)
+	      add (n);
+	}
+      if (f)
+	{
+	  for (cgraph_edge *e = f->callees; e; e = e->next_callee)
+	    add (e->callee);
+	}
+      ipa_ref *ref = NULL;
+      for (unsigned i = 0; node->iterate_reference (i, ref); i++)
+	add (ref->referred);
+    }
+  leave_to_others (gone);
+  symtab->remove_unreachable_nodes (NULL);
+}
+
+/* Other files write these.  What is public becomes a declaration.  */
+static void
+leave_to_others (vec<symtab_node *> &all)
+{
   for (symtab_node *n : all)
     {
       if (n->same_comdat_group)
 	n->remove_from_same_comdat_group ();
       n->set_comdat_group (NULL);
+      if (!TREE_PUBLIC (n->decl)) /* a part of another one in the group, which goes with it */
+	continue;
       make_external (n->decl);
       if (cgraph_node *thunk = dyn_cast<cgraph_node *> (n); thunk && thunk->thunk)
 	{
@@ -480,8 +864,14 @@ emitted_elsewhere (symtab_node *symbol)
 	  thunk->reset ();
 	  thunk->thunk = false;
 	}
+      /* The passes that optimize look at each function that is called, and expect a body of each that is defined.  */
+      if (cgraph_node *f = dyn_cast<cgraph_node *> (n); optimize && f && !f->analyzed)
+	{
+	  if (f->previous == f)
+	    symtab_wake_1 (f);
+	  f->reset ();
+	}
     }
-  return true;
 }
 
 static void
@@ -1145,6 +1535,7 @@ start_compiler (char **field)
   resident_bodies_mode = field[0][0] == 'B';
   keep_mode = field[0][0] == 'K' || resident_function_mode || resident_bodies_mode;
   nothrow_path = concat (field[4], ".nothrow", NULL);
+  read_small ();
   waiting = false;
   if (getenv ("GCCPLUS_TIMES"))
     phase[0] = processor_time ();
@@ -1191,8 +1582,11 @@ start_compiler (char **field)
   asm_out_file = fdopen (ends[1], "w");
   setvbuf (asm_out_file, NULL, _IOFBF, 1 << 18);
   targetm.asm_out.file_start ();
-  if (claims && !optimize)
+  if (claims)
     symtab_elsewhere_hook = emitted_elsewhere;
+  symtab_optimized_hook = whole_file_optimized;
+  symtab_unit_hook = optimize ? as_before : NULL;
+  object_path = xstrdup (field[3]);
   symtab_prepare_hook = resident_prepare_symbols;
   if (!resident_bodies_mode && field[8] && *field[8])
     {
@@ -1429,6 +1823,8 @@ resident_finish (void)
     return;
   stamp ("code written");
   write_notes ();
+  resident_reuse_finish ();
+  write_small ();
   if (!resident_bodies_mode)
     {
       /* The copies of these are in the object, so that an edit of one compiles this file again.  After an edit of the
@@ -1450,9 +1846,14 @@ resident_finish (void)
 	functions += TREE_ASM_WRITTEN (node->decl) && !DECL_EXTERNAL (node->decl);
       fprintf (stderr, "times: parse %.0f, templates and analysis %.0f, code %.0f ms; %d functions written, %d shared kept, %d left to others, %d not instantiated\n",
 	       phase[1] - phase[0], phase[2] - phase[1], processor_time () - phase[2], functions, kept, given, skipped);
+      if (optimize)
+	fprintf (stderr, "optimize: before inlining %.0f, after it %.0f ms; %d left to others after inlining\n", phase[3] - phase[2],
+		 processor_time () - phase[3], given_late);
     }
   int status = 0;
   if (assembler && (waitpid (assembler, &status, 0) < 0 || status) && !seen_error ())
     error ("the assembler failed");
+  if (optimize)
+    finish_unit ();
   stamp ("assembled");
 }

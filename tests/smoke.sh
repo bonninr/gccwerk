@@ -134,6 +134,52 @@ H
 GCCPLUS_CHECK_COSTS=1 "$G" -once -fresh -v -objdir costs.o -o costs -- -std=c++20 costs.cc > log 2>&1; c=$?
 "$P" -std=c++20 costs.cc -o costs-plain && LD_LIBRARY_PATH=$(dirname "$("$P" -print-file-name=libstdc++.so.6)") ./costs-plain > expected
 if [ $c = 0 ] && ./costs | cmp - expected && ! grep -q 'internal compiler\|differ from' log; then echo "ok: known register costs"; else bad=1; echo "WRONG: known register costs: $c"; head -c 3000 log; fi
+# Optimized: functions that are as before keep their code, with what it needs: alignment, facts for callers, constants
+mkdir -p opt; cat > opt/h.h <<'H'
+#pragma once
+#include <map>
+#include <string>
+#include <vector>
+struct Counts { long first; long all[9]; int used; };
+extern thread_local Counts counts;
+void clear();
+void fill(float *p, int n, float by);
+template <class T> struct Sum { T v{}; __attribute__((noinline)) void add(const std::vector<T> &x) { for (auto &y : x) v += y; } };
+inline __attribute__((noinline)) int weight(int x) { return x * 3 + 1; }
+struct Part { union { int a; float b; }; union { int c; float d; }; auto more() { return [this](int x) { return a + c + x; }; } };
+H
+cat > opt/a.cc <<'H'
+#include <cstdio>
+#include "h.h"
+static float line[33];
+static int own(int x) { switch (x) { case 0: return 5; case 1: return 9; case 2: return 2; case 3: return 7; default: return 1; } }
+int main() {
+  clear(); fill(line, 33, 1.5f); Sum<float> s; s.add({line, line + 33}); Sum<int> t; t.add({1, 2, 3});
+  std::map<std::string, int> m; for (int i = 0; i < 9; ++i) m[std::to_string(i % 4)] += own(i % 5) + weight(i);
+  Part p; p.a = 3; p.c = 4; counts.all[3] += p.more()(1);
+  printf("%d %d %d %ld %d\n", int(s.v), t.v, m["2"], counts.first + counts.all[3], weight(counts.used));
+}
+H
+cat > opt/b.cc <<'H'
+#include "h.h"
+thread_local Counts counts;
+void clear() { counts = {}; counts.first = 2; for (int i = 0; i < 8; ++i) counts.all[i] = i; }
+void fill(float *p, int n, float by) { for (int i = 0; i < n; ++i) p[i] = i * by + 0.25f; counts.used = weight(n); }
+H
+o() { # expected output, name, what the messages contain
+  (cd opt && timeout "${LIMIT:-60}" "$G" -v -o app -- -std=c++20 -O3 a.cc b.cc) > log 2>&1; c=$?; r=$(opt/app 2>&1)
+  if [ "$c $r" = "0 $1" ] && ! grep -q 'internal compiler\|other code\|other object' log && { [ -z "${3-}" ] || grep -q -- "$3" log; }; then echo "ok: optimized, $2"
+  else bad=1; echo "WRONG: optimized, $2: got $c $r, expected 0 $1"; head -c 3000 log; fi
+}
+export GCCPLUS_TIMES=1 # says how many functions are as before
+o '800 6 37 13 301' build
+echo '// comment' >> opt/h.h; o '800 6 37 13 301' 'header edit without another function' 'unit: as before'
+sed -i 's/return 2; case 3/return 4; case 3/' opt/a.cc; o '800 6 39 13 301' 'function edit' '[1-9][0-9]* as before'
+sed -i 's/x \* 3 + 1/x * 3 + 2/' opt/h.h; o '800 6 41 13 305' 'edit of a header function' '[1-9][0-9]* as before'
+sed -i 's/counts.first = 2;/counts.first = 3;/' opt/b.cc; o '800 6 41 14 305' 'function edit in another file' '[1-9][0-9]* as before'
+(cd opt && "$G" -stop -- a.cc b.cc) > /dev/null 2>&1; export GCCPLUS_CHECK_REUSE=1
+echo '// comment' >> opt/h.h; o '800 6 41 14 305' 'all compiled again and compared' '[1-9][0-9]* as before'
+(cd opt && "$G" -stop -- a.cc b.cc) > /dev/null 2>&1; unset GCCPLUS_CHECK_REUSE GCCPLUS_TIMES
 # A file that includes itself: the text below its includes counts above them too
 cat > s.cc <<'H'
 #ifndef INSIDE
