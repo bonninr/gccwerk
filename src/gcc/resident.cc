@@ -1682,9 +1682,8 @@ ask_what_is_reached (void)
   for (unsigned k = 0; k < defined; k++)
     if (kinds[k] && !is_reached (names[k]))
       gone.safe_push (nodes[k]);
-  if (gone.is_empty ())
-    return;
-  leave_to_others (gone, true);
+  if (gone.length ())
+    leave_to_others (gone, true);
   for (symtab_node *n : gone)
     {
       n->force_output = n->forced_by_abi = n->externally_visible = false;
@@ -1712,6 +1711,10 @@ before_optimizations (void)
       ask_what_is_reached ();
       if (large_early)
 	share_rest (true);
+      /* One call leaves symbols that only the removed ones used.  The keys of functions depend on which symbols are there, so
+	 this must not depend on what other files have taken over.  */
+      for (int i = 0; i < 8 && symtab->remove_unreachable_nodes (NULL); i++)
+	;
       bitmap_obstack_release (NULL);
     }
   return as_before ();

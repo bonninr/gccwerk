@@ -240,6 +240,8 @@ public:
       }
     b.visited = 0;
     b.deprecated_flag = 0;
+    if (TYPE_P (t))
+      b.public_flag = 0; /* TYPE_CACHED_VALUES_P: whether a constant of this type was needed so far */
     if (DECL_P (t) || TYPE_P (t))
       b.u.bits.lang_flag_0 = b.u.bits.lang_flag_1 = b.u.bits.lang_flag_2 = b.u.bits.lang_flag_3
 	= b.u.bits.lang_flag_4 = b.u.bits.lang_flag_5 = b.u.bits.lang_flag_6 = 0;
@@ -357,7 +359,10 @@ public:
 	   | (uint64_t) decl_replaceable_p (decl, false) << 10 | (uint64_t) TREE_STATIC (decl) << 11);
     if (!n)
       {
-	h.add (3);
+	/* A symbol of another file has a node or not, depending on what was removed before.  Without one, it is like one of
+	   which nothing is known.  */
+	h.add (DECL_EXTERNAL (decl) ? (int) AVAIL_NOT_AVAILABLE : -1);
+	h.text ("");
 	return;
       }
     h.add (n->get_availability () | n->alias << 4 | n->weakref << 5 | n->externally_visible << 6
@@ -905,8 +910,7 @@ variable_key (tree d, int depth)
   w.tree_1 (DECL_SIZE (d));
   w.list (DECL_ATTRIBUTES (d));
   w.symbol (n, d);
-  if (n)
-    h.add (n->writeonly | n->used_by_single_function << 1 | n->dynamically_initialized << 2);
+  h.add (n ? n->writeonly | n->used_by_single_function << 1 | n->dynamically_initialized << 2 : 0);
   if (DECL_HAS_VALUE_EXPR_P (d))
     w.tree_1 (DECL_VALUE_EXPR (d));
   tree init = depth < 50 ? ctor_for_folding (d) : error_mark_node;
@@ -942,8 +946,7 @@ function_key (tree d)
 	   | DECL_CXX_DESTRUCTOR_P (d) << 8 | DECL_VIRTUAL_P (d) << 9 | DECL_ARTIFICIAL (d) << 10
 	   | DECL_DECLARED_INLINE_P (d) << 11 | DECL_NO_LIMIT_STACK (d) << 12);
   w.options (d);
-  if (n)
-    w.symbol (n, d);
+  w.symbol (n, d);
   const key128 k = w.bad ? key128 { 0, 0 } : w.h.key ();
   function_keys->put (d, k);
   return k;
