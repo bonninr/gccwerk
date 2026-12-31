@@ -7,8 +7,13 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <ctime>
+#include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
+#include <unistd.h>
 
 namespace memory {
 constexpr size_t large = 2 << 20, step = 32 * large;
@@ -33,6 +38,37 @@ inline unsigned class_of(size_t &size) { // rounds the size up to that of the cl
   return 64 + (power - 10) * 4 + n;
 }
 
+// When the free memory is in small pieces, the kernel moves pages until it has a large one, and the process waits. That can
+// cost more than large pages gain. The kernel counts these waits. While they come fast, all compilers use small pages.
+struct Watch {
+  long waits, at, until; // the counter at the last look, the time of it, and how long small pages stay, in milliseconds
+};
+static Watch *watch; // shared by all processes that come from this one
+static bool small;
+
+static void watch_large_pages() {
+  if (!watch) return;
+  timespec clock;
+  clock_gettime(CLOCK_MONOTONIC, &clock);
+  const long now = clock.tv_sec * 1000 + clock.tv_nsec / 1000000, passed = now - __atomic_load_n(&watch->at, __ATOMIC_RELAXED);
+  if (passed >= 100) {
+    __atomic_store_n(&watch->at, now, __ATOMIC_RELAXED);
+    int f = open("/proc/vmstat", O_RDONLY | O_CLOEXEC);
+    if (f < 0) return;
+    char text[16384];
+    size_t n = 0;
+    for (ssize_t r; n < sizeof text - 1 && (r = read(f, text + n, sizeof text - 1 - n)) > 0;) n += r;
+    close(f);
+    text[n] = 0;
+    const char *p = strstr(text, "\ncompact_stall ");
+    if (!p) return;
+    const long waits = atol(p + 15), before = __atomic_exchange_n(&watch->waits, waits, __ATOMIC_RELAXED);
+    if (before && waits - before > 10 + passed * 30 / 1000) __atomic_store_n(&watch->until, now + 10000, __ATOMIC_RELAXED);
+  }
+  const bool now_small = now < __atomic_load_n(&watch->until, __ATOMIC_RELAXED);
+  if (now_small != small && !prctl(PR_SET_THP_DISABLE, now_small ? 1UL : 0UL, 0UL, 0UL, 0UL)) small = now_small;
+}
+
 inline bool grow(size_t size) {
   if (!base) {
     void *room;
@@ -40,11 +76,13 @@ inline bool grow(size_t size) {
       if ((reserve /= 2) < 4 * step) return false;
     base = reinterpret_cast<char *>((reinterpret_cast<uintptr_t>(room) + large - 1) & ~uintptr_t(large - 1));
     own = next = end = base;
+    void *shared = mmap(nullptr, sizeof(Watch), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (shared != MAP_FAILED) watch = static_cast<Watch *>(shared);
     next += 8; // so that what follows a head is a multiple of 16
   }
   size_t more = (size + step - 1) / step * step;
   if (end + more > base + reserve - large || mprotect(end, more, PROT_READ | PROT_WRITE)) return false;
-  if (own != base) madvise(end, more, MADV_HUGEPAGE);
+  if (own != base) watch_large_pages(), madvise(end, more, MADV_HUGEPAGE);
   end += more;
   return true;
 }
@@ -77,6 +115,7 @@ inline void release(void *p) {
 
 // In a new process: leave alone what there is.
 static void start_process() {
+  watch_large_pages();
   if (!base) return;
   memset(gaps, 0, sizeof gaps);
   uintptr_t at = (reinterpret_cast<uintptr_t>(next) + large - 1) & ~uintptr_t(large - 1);

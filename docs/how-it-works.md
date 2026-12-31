@@ -8,7 +8,7 @@ The server starts one GCC and lets it parse the headers that several files inclu
 
 To compile a file, the last layer forks. The child has all declarations in memory and reads only the source file. After a header changed, the layers from that header on load again, and the ones below stay. In a full build, a file starts as soon as the layer with its last shared header is ready. While processors have nothing to do, files that lack only a little text start too and read it themselves.
 
-Most functions of the headers are not used in a given file. The layer takes these, and unused variables, out of the lists that GCC walks for each file. The first use puts them back. Memory that a compiler writes to comes from large pages of its own, so that it copies few pages of the layer.
+Most functions of the headers are not used in a given file. The layer takes these, and unused variables, out of the lists that GCC walks for each file. The first use puts them back. Memory that a compiler writes to comes from large pages of its own, so that it copies few pages of the layer. When the free memory is in small pieces, for example after weeks without a restart, the kernel has to move memory to make a large page. The compilers watch its counter of such waits and use small pages while they come fast.
 
 Some headers have an error without the text before them. While a layer loads, a copy of the process waits a few headers behind. When a header has an error, that copy goes on without it. The files that need such a header read it themselves.
 
