@@ -7,6 +7,7 @@
 
 namespace identical {
 struct Raw { // what is on disk, with comments
+  bool recent = false;  // written so shortly before that the next write could have the same time
   timespec time{}, change{};
   off_t size = -1;
   ino_t inode = 0;
@@ -49,10 +50,10 @@ static const Raw &look(const string &path) {
   r.round = g.round;
   struct stat s;
   if (stat(path.c_str(), &s) || S_ISDIR(s.st_mode)) { r = {}, r.round = g.round; return r; }
-  if (r.key && r.size == s.st_size && r.inode == s.st_ino && !memcmp(&r.time, &s.st_mtim, sizeof r.time) && !memcmp(&r.change, &s.st_ctim, sizeof r.change)) return r;
+  if (r.key && !r.recent && r.size == s.st_size && r.inode == s.st_ino && !memcmp(&r.time, &s.st_mtim, sizeof r.time) && !memcmp(&r.change, &s.st_ctim, sizeof r.change)) return r;
   string text;
   if (!read_file(path, text)) { r = {}, r.round = g.round; return r; }
-  r.time = s.st_mtim, r.change = s.st_ctim, r.size = s.st_size, r.inode = s.st_ino;
+  r.time = s.st_mtim, r.change = s.st_ctim, r.size = s.st_size, r.inode = s.st_ino, r.recent = just_now(s.st_ctim);
   r.key = hash(text, text.size() + 1) | 1;
   if (std::pair(r.change.tv_sec, r.change.tv_nsec) > std::pair(newest.tv_sec, newest.tv_nsec)) newest = r.change;
   r.clock = text.find("__TIME__") != text.npos || text.find("__DATE__") != text.npos || text.find("__TIMESTAMP__") != text.npos;

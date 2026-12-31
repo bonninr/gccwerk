@@ -243,6 +243,12 @@ static void stamp(const char *what) {
 }
 static string object(size_t i, const char *ext = ".o") { return g.objdir + "/" + std::to_string(i) + ext; }
 
+// Files get the time of a clock that moves every few milliseconds. The next write of this one could have the same time.
+static bool just_now(const timespec &t) {
+  timespec at;
+  clock_gettime(CLOCK_REALTIME_COARSE, &at);
+  return (at.tv_sec - t.tv_sec) * 1e3 + (at.tv_nsec - t.tv_nsec) / 1e6 < 20;
+}
 // Each build looks at a file once, at its start. So an edit during a build counts for the next one.
 static uint64_t key_of(const string &path, Text &t) {
   if (t.round == g.round) return t.key;
@@ -254,6 +260,7 @@ static uint64_t key_of(const string &path, Text &t) {
   read_file(path, text);
   if (t.size >= 0 && t.base.empty()) t.base = std::move(t.text), t.base_key = t.key;
   t.time = s.st_mtim, t.size = s.st_size, t.inode = s.st_ino;
+  if (just_now(s.st_mtim)) t.time = {}; // look again in the next build
   t.key = t.real = hash(without_comments(text)), g.changed = true;
   if (t.real == t.base_key) t.base.clear();
   if (!path.starts_with("/usr/")) t.text = std::move(text);
@@ -1758,9 +1765,10 @@ static bool build() {
   new_bodies(loaded);
   // Layers with a changed header load again.
   size_t stale = g.layers.size();
+  const string own = whole_path(g.objdir) + "/";
   for (size_t k = 1; k < g.layers.size() && stale == g.layers.size(); ++k)
     for (auto &h : closure({whole_path(format("%s/layer%zu.h", g.objdir.c_str(), k))})) {
-      if (h.starts_with("/usr/")) continue;
+      if (h.starts_with("/usr/") || h.starts_with(own)) continue; // load_layers writes the files with the lists itself
       auto [it, added] = loaded.try_emplace(h, key_of(h));
       if (!added && it->second != key_of(h)) stale = std::min(stale, k);
     }
