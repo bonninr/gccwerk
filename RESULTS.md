@@ -25,31 +25,47 @@ Intel Core i7-7700, 32 GB of memory, Ubuntu 24.04, with nothing else running. Th
 | Bullet, header that few files use | 1.28 | 0.96 | **0.08** |
 | Bullet, header that all files use | 16.5 | 0.96 | **0.08** |
 
-## 12 threads with `-O3`
+## 12 threads
 
-AMD Ryzen 9 5900X with 12 threads on 6 cores, 64 GB of memory, Ubuntu 24.04, with nothing else running. RocksDB is built with `examples/simple_example.cc`, Jolt Physics with its unit tests and Bullet with its hello world. The times of 0.1.2 are from its x86-64 package. Those of 0.1.3 are from a package that `build.sh` made on this machine from the same compiler source. Each time is the middle of three runs, and of two for the first edit. GCC made each build and edit once. The last column compares GCC with 0.1.3, for function edits with the next edit.
+AMD Ryzen 5 5600X, 32 GB of memory, Debian 13 in a container, with nothing else running. GCC is the official image `gcc:16.2`, with mold 3.1.0 as its linker. Both versions of gccwerk are the x86-64 packages of the release page. All of them ran on the same computer. RocksDB is built with `examples/simple_example.cc`, Jolt Physics with its unit tests and Bullet with its hello world.
 
-After the first edit of a function in a file, a compiler stays ready for this file. The next edits of functions in it are faster.
+Full builds of gccwerk are the middle of three runs. Each edit was made six times in a row, and the time is the middle of the last five. After the first edit of a function in a file, a compiler stays ready for this file, so the first edit has its own column. GCC made the full builds and the edits of over 30 s once, and the other edits three times. The last column compares GCC with 0.1.3, for function edits with the next edits.
 
-| | GCC 16.2 | 0.1.2 | 0.1.3, build or first edit | 0.1.3, next edits | |
+| `-O3` | GCC 16.2 | 0.1.2 | 0.1.3, build or first edit | 0.1.3, next edits | |
 |---|---:|---:|---:|---:|---:|
-| RocksDB, full build, 337 files | 165 | 33.2 | **28.5** |  | 5.8x |
-| RocksDB, function edit in `coding.cc` | 0.66 | 0.13 | **0.14** | **0.09** | 7.3x |
-| RocksDB, function edit in `version_set.cc` | 15.7 | 2.50 | **2.71** | **0.55** | 29x |
-| RocksDB, function edit in `db_impl.cc` | 16.5 | 2.78 | **2.02** | **0.37** | 45x |
-| RocksDB, header `slice.h`, 319 files | 165 | 11.2 | **1.29** |  | 128x |
-| Jolt Physics, full build, 248 files | 63.7 | 17.2 | **17.4** |  | 3.7x |
-| Jolt Physics, function edit | 3.04 | 0.48 | **0.53** | **0.21** | 14x |
-| Jolt Physics, header that 6 files use | 7.16 | 0.61 | **0.28** |  | 26x |
-| Jolt Physics, header that all files use | 63.2 | 8.49 | **7.12** |  | 8.9x |
-| Bullet, full build, 174 files | 15.8 | 2.70 | **2.40** |  | 6.6x |
-| Bullet, function edit | 1.59 | 0.19 | **0.20** | **0.11** | 14x |
-| Bullet, header that 8 files use | 1.94 | 0.67 | **0.45** |  | 4.3x |
-| Bullet, header that 157 files use | 15.2 | 1.92 | **1.36** |  | 11x |
+| RocksDB 10.10.1, full build, 337 files | 179 | 41.5 | **32.9** |  | 5.4x |
+| RocksDB, function edit in `coding.cc` | 0.64 | 0.13 | **0.13** | **0.09** | 7.0x |
+| RocksDB, function edit in `version_set.cc` | 15.7 | 2.51 | **2.97** | **0.51** | 31x |
+| RocksDB, function edit in `db_impl.cc` | 16.3 | 2.76 | **2.05** | **0.37** | 44x |
+| RocksDB, header `slice.h`, 319 files | 177 | 11.2 | **1.32** |  | 134x |
+| Jolt Physics, full build, 248 files | 68.4 | 19.3 | **19.8** |  | 3.4x |
+| Jolt Physics, function edit | 3.08 | 0.51 | **0.53** | **0.21** | 15x |
+| Jolt Physics, header that 6 files use | 7.01 | 0.60 | **0.29** |  | 25x |
+| Jolt Physics, header that all files use | 68.3 | 9.16 | **7.49** |  | 9.1x |
+| Bullet, full build, 174 files | 17.0 | 2.92 | **2.55** |  | 6.7x |
+| Bullet, function edit | 1.58 | 0.19 | **0.21** | **0.11** | 14x |
+| Bullet, header that 8 files use | 2.07 | 0.68 | **0.47** |  | 4.4x |
+| Bullet, header that 157 files use | 16.5 | 2.01 | **1.40** |  | 12x |
+
+| `-O0` | GCC 16.2 | 0.1.3 | |
+|---|---:|---:|---:|
+| RocksDB 10.10.1, full build, 337 files | 134 | **15.0** | 8.9x |
+| RocksDB, function edit in `coding.cc` | 0.66 | **0.13** | 5.0x |
+| RocksDB, function edit in `version_set.cc` | 7.87 | **0.22** | 36x |
+| RocksDB, function edit in `db_impl.cc` | 8.67 | **0.15** | 59x |
+| RocksDB, header `slice.h`, 319 files | 133 | **0.14** | 978x |
+| Jolt Physics, full build, 248 files | 48.1 | **6.42** | 7.5x |
+| Jolt Physics, function edit | 1.92 | **0.07** | 26x |
+| Jolt Physics, header that 6 files use | 2.84 | **0.07** | 43x |
+| Jolt Physics, header that all files use | 48.3 | **3.09** | 16x |
+| Bullet, full build, 174 files | 8.42 | **2.01** | 4.2x |
+| Bullet, function edit | 0.59 | **0.06** | 9.9x |
+| Bullet, header that 8 files use | 0.82 | **0.05** | 15x |
+| Bullet, header that 157 files use | 8.04 | **0.06** | 135x |
 
 Not every edit can use the compiler that stayed. Of 42 edits at random places in three source files of each program, it took 32 in RocksDB, 33 in Bullet and 17 in Jolt Physics. The others compiled the file from its headers on, which takes as long as a first edit.
 
-The programs compute the same results as those of GCC and run equally fast. Each time is the middle of seven runs.
+The programs compute the same results as those of GCC and run equally fast. These times are from a Ryzen 9 5900X, each one the middle of seven runs.
 
 | Program, `-O3` | GCC 16.2 | 0.1.3 |
 |---|---:|---:|
@@ -57,7 +73,7 @@ The programs compute the same results as those of GCC and run equally fast. Each
 | Jolt Physics performance test, `ConvexVsMesh`, one thread | 1.203 | 1.216 |
 | Bullet, 1,134 bodies, 260 steps | 1.118 | 1.122 |
 
-With `-O0` the times are those of 0.1.2, except for `slice.h` of RocksDB: this edit takes **0.15** instead of 14.0.
+This computer had run for three weeks, and its free memory was in small pieces. The kernel then moves memory for each large page that a program asks for. Version 0.1.3 notices this and uses small pages as long as it lasts. On another computer of this kind, the full build of RocksDB took 39.3 with this change and 45.4 without it, with a compiler without a profile.
 
 ## Version 0.1.2 with `-O3`, 12 threads
 

@@ -15,7 +15,7 @@
 
 gccwerk is a fork of GCC for the edit and test cycle. It applies the ideas of Clangwerk to GCC and builds RocksDB, a project of 337 files, **9.7 times faster** than standard GCC in debug mode on 8 threads. After you edit a function in one of its largest files, the new program is ready in **0.2 to 0.3 s**, **35 to 50 times faster** than with GCC.
 
-Optimised builds are fast too. With `-O3` on 12 threads, the same project builds in **29 s** instead of 165 s, an edit in its largest files takes **0.4 to 0.6 s** after the first one, and the program runs as fast as the one from GCC.
+Optimised builds are fast too. With `-O3` on 12 threads, the same project builds in **33 s** instead of 179 s, an edit in its largest files takes **0.4 to 0.5 s** after the first one, and the program runs as fast as the one from GCC.
 
 It consists of a patch to the C++ front end of GCC 16.2, a server that keeps parsed headers in memory between builds, and the [mold](https://github.com/rui314/mold) linker. You call it like a compiler, with your flags and all your source files. The program is called `gccplus`.
 
@@ -43,33 +43,33 @@ A dash means that the program did not build. Each edit changes the body of one f
 
 ### Optimised builds
 
-The same with `-O3` on 12 threads, with version 0.1.3. After the first edit of a function in a file, a compiler stays ready for this file, so the next edits are faster.
+The same with `-O3` on 12 threads, with version 0.1.3 and the official image of GCC 16.2. After the first edit of a function in a file, a compiler stays ready for this file, so the next edits are faster.
 
 | | GCC 16.2 | gccwerk |
 |---|---:|---:|
-| RocksDB, function edit in `coding.cc` | 0.66 s | **0.09 s**, first edit 0.14 s |
-| RocksDB, function edit in `version_set.cc` | 15.7 s | **0.55 s**, first edit 2.71 s |
-| RocksDB, function edit in `db_impl.cc` | 16.5 s | **0.37 s**, first edit 2.02 s |
-| RocksDB, header that 319 files use | 165 s | **1.29 s** |
-| RocksDB, full build | 165 s | **28.5 s** |
-| Jolt Physics, function edit | 3.04 s | **0.21 s**, first edit 0.53 s |
-| Jolt Physics, header that 6 files use | 7.16 s | **0.28 s** |
-| Jolt Physics, header that all files use | 63.2 s | **7.12 s** |
-| Jolt Physics, full build | 63.7 s | **17.4 s** |
-| Bullet, function edit | 1.59 s | **0.11 s**, first edit 0.20 s |
-| Bullet, header that 157 files use | 15.2 s | **1.36 s** |
-| Bullet, full build | 15.8 s | **2.40 s** |
+| RocksDB, function edit in `coding.cc` | 0.64 s | **0.09 s**, first edit 0.13 s |
+| RocksDB, function edit in `version_set.cc` | 15.7 s | **0.51 s**, first edit 2.97 s |
+| RocksDB, function edit in `db_impl.cc` | 16.3 s | **0.37 s**, first edit 2.05 s |
+| RocksDB, header that 319 files use | 177 s | **1.32 s** |
+| RocksDB, full build | 179 s | **32.9 s** |
+| Jolt Physics, function edit | 3.08 s | **0.21 s**, first edit 0.53 s |
+| Jolt Physics, header that 6 files use | 7.01 s | **0.29 s** |
+| Jolt Physics, header that all files use | 68.3 s | **7.49 s** |
+| Jolt Physics, full build | 68.4 s | **19.8 s** |
+| Bullet, function edit | 1.58 s | **0.11 s**, first edit 0.21 s |
+| Bullet, header that 157 files use | 16.5 s | **1.40 s** |
+| Bullet, full build | 17.0 s | **2.55 s** |
 
-gccwerk leaves out code that the program cannot reach. RocksDB is built with a small example, Jolt Physics with its unit tests and Bullet with its hello world. The less of a library a program uses, the faster the build. The gain also depends on the machine: on a Core i7-14700K with 8 threads, these full builds are 2.8 to 5.4 times faster than with GCC with version 0.1.2. [RESULTS.md](RESULTS.md#12-threads-with--o3) also says which edits are the fast ones, and has the speed of the programs.
+gccwerk leaves out code that the program cannot reach. RocksDB is built with a small example, Jolt Physics with its unit tests and Bullet with its hello world. The less of a library a program uses, the faster the build. The gain also depends on the machine: on a Core i7-14700K with 8 threads, these full builds are 2.8 to 5.4 times faster than with GCC with version 0.1.2. [RESULTS.md](RESULTS.md#12-threads) also says which edits are the fast ones, and has the speed of the programs.
 
 ## Quick start
 
 The [release page](https://github.com/bonninr/gccwerk/releases) has archives for Linux on x86-64, arm64 and RISC-V. [Version 0.1.1](https://github.com/bonninr/gccwerk/releases/tag/v0.1.1) also has them for POWER, IBM Z and LoongArch. An archive contains the compiler, the C++ library and the linker, and runs from any folder. It needs the assembler and the C library of the system, on Ubuntu the packages `binutils` and `libc6-dev`.
 
 ```sh
-curl -fLO https://github.com/bonninr/gccwerk/releases/download/v0.1.2/gccwerk-0.1.2-x86_64-linux.tar.xz
-tar xf gccwerk-0.1.2-x86_64-linux.tar.xz
-export PATH=$PWD/gccwerk-0.1.2-x86_64-linux/bin:$PATH
+curl -fLO https://github.com/bonninr/gccwerk/releases/download/v0.1.3/gccwerk-0.1.3-x86_64-linux.tar.xz
+tar xf gccwerk-0.1.3-x86_64-linux.tar.xz
+export PATH=$PWD/gccwerk-0.1.3-x86_64-linux/bin:$PATH
 ```
 
 To build it from source instead, use these commands on Ubuntu 24.04. The build takes about 2.5 hours of processor time, or one hour with `--quick`, and the [platform guide](docs/platforms.md) covers other systems.
