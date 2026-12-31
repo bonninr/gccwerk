@@ -28,6 +28,6 @@ test_one() { docker run --rm ${platform:+--platform "$platform"} -e LIMIT=$limit
 bad=0
 for i in $images; do
   start=$(date +%s)
-  if test_one "$i" > "$dir/log" 2>&1; then echo "ok: $i ($(grep -c '^ok' "$dir/log") tests, $(($(date +%s) - start)) s)"; else bad=1; echo "FAILED: $i"; tail -40 "$dir/log"; fi
+  if test_one "$i" > "$dir/log" 2>&1; then echo "ok: $i ($(grep -c '^ok' "$dir/log") tests, $(($(date +%s) - start)) s)"; else bad=1; echo "FAILED: $i"; tail -40 "$dir/log"; grep '^WRONG' "$dir/log" || true; fi
 done
 rm -rf "$dir"; exit $bad

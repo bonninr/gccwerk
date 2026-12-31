@@ -15,6 +15,8 @@
 
 gccwerk is a fork of GCC for the edit and test cycle. It applies the ideas of Clangwerk to GCC and builds RocksDB, a project of 337 files, **9.7 times faster** than standard GCC in debug mode on 8 threads. After you edit a function in one of its largest files, the new program is ready in **0.2 to 0.3 s**, **35 to 50 times faster** than with GCC.
 
+Optimised builds are fast too. With `-O3` on 12 threads, the same project builds in **38 s** instead of 187 s, and the program runs as fast as the one from GCC.
+
 It consists of a patch to the C++ front end of GCC 16.2, a server that keeps parsed headers in memory between builds, and the [mold](https://github.com/rui314/mold) linker. You call it like a compiler, with your flags and all your source files. The program is called `gccplus`.
 
 gccwerk keeps the GCC front end, code generator and standard library. The programs do what the ones from GCC do, and forced inlining stays as it is. Random edits check this against plain GCC.
@@ -39,14 +41,34 @@ The times run from the command to the linked program, with `-O0` on 8 threads.
 
 A dash means that the program did not build. Each edit changes the body of one function. The edited function of Jolt Physics that all files can use has forced inlining, so the 90 files with a copy of it compile again. [RESULTS.md](RESULTS.md) has the conditions and the times on other machines.
 
+### Optimised builds
+
+The same with `-O3` on 12 threads, from the x86-64 package of version 0.1.2.
+
+| | GCC 16.2 | gccwerk |
+|---|---:|---:|
+| RocksDB, function edit in `coding.cc` | 0.67 s | **0.13 s** |
+| RocksDB, function edit in `db_impl.cc` | 17.0 s | **2.75 s** |
+| RocksDB, header that 319 files use | 187 s | **11.3 s** |
+| RocksDB, full build | 187 s | **38.4 s** |
+| Jolt Physics, function edit | 3.14 s | **0.50 s** |
+| Jolt Physics, header that 6 files use | 7.24 s | **0.62 s** |
+| Jolt Physics, header that all files use | 73.1 s | **9.13 s** |
+| Jolt Physics, full build | 72.7 s | **19.0 s** |
+| Bullet, function edit | 1.63 s | **0.19 s** |
+| Bullet, header that 157 files use | 17.4 s | **2.02 s** |
+| Bullet, full build | 18.4 s | **2.91 s** |
+
+gccwerk leaves out code that the program cannot reach. RocksDB is built with a small example, Jolt Physics with its unit tests and Bullet with its hello world. The less of a library a program uses, the faster the build. [RESULTS.md](RESULTS.md#12-threads-with--o3) also has the times with all code kept, and the speed of the programs.
+
 ## Quick start
 
 The [release page](https://github.com/bonninr/gccwerk/releases) has archives for eight Linux systems. An archive contains the compiler, the C++ library and the linker, and runs from any folder. It needs the assembler and the C library of the system, on Ubuntu the packages `binutils` and `libc6-dev`.
 
 ```sh
-curl -fLO https://github.com/bonninr/gccwerk/releases/download/v0.1.1/gccwerk-0.1.1-x86_64-linux.tar.xz
-tar xf gccwerk-0.1.1-x86_64-linux.tar.xz
-export PATH=$PWD/gccwerk-0.1.1-x86_64-linux/bin:$PATH
+curl -fLO https://github.com/bonninr/gccwerk/releases/download/v0.1.2/gccwerk-0.1.2-x86_64-linux.tar.xz
+tar xf gccwerk-0.1.2-x86_64-linux.tar.xz
+export PATH=$PWD/gccwerk-0.1.2-x86_64-linux/bin:$PATH
 ```
 
 To build it from source instead, use these commands on Ubuntu 24.04. The build takes about 2.5 hours of processor time, or one hour with `--quick`, and the [platform guide](docs/platforms.md) covers other systems.
@@ -93,7 +115,7 @@ gccwerk compiles any C++ version that GCC 16.2 does, because GCC still reads eve
 | Standard library | libstdc++ 16 | libstdc++ 16 | System |
 | Prebuilt libraries | Yes | Yes | Yes |
 | Debug builds | Yes | Yes | Yes |
-| Optimised builds | Yes | Experimental | Yes |
+| Optimised builds | Yes | Yes | Yes |
 
 | Linux on | Package | State |
 |---|---|---|
@@ -114,6 +136,7 @@ GCC parses the same headers and compiles the same inline functions again for eve
 
 - Compiler processes fork from a running GCC that has already parsed the headers. This replaces precompiled headers.
 - One file compiles each inline or template function for all the others.
+- Optimised builds leave out what the program cannot reach, and after an edit keep the finished code of functions that stay the same.
 - After an edit inside a function, only that function compiles. The old code jumps to the new code.
 - A changed function body in a header compiles once for the program. Files with an inlined copy of it compile again, and all others stay.
 - A background recompile then replaces the patched object files.
@@ -125,11 +148,13 @@ GCC parses the same headers and compiles the same inline functions again for eve
 
 ## Limits
 
-gccwerk is for the edit and test cycle of C++ programs with `-O0`. Use GCC for release builds.
+gccwerk is for the edit and test cycle of C++ programs. Use GCC for release builds.
 
 - It builds programs from C++ files. C files and static libraries need a call of `gcc` or `ar`.
 - All files share one set of flags.
 - A new function, or a change outside of functions, compiles the whole file.
+- With `-O1` and higher, an edit reads the whole file again and optimises the functions that changed. On arm64, POWER, RISC-V and LoongArch it optimises the whole file.
+- An optimised program has no functions that nothing uses. To call one from a debugger or to look it up with `dlsym`, build with `-rdynamic` or with the environment variable `GCCPLUS_KEEP_UNUSED=1`.
 - An error in a shared header goes to `layers.log`. The files that include the header then show it.
 
 [docs/todo.md](docs/todo.md) lists what comes next.

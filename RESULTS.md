@@ -1,6 +1,6 @@
 # Measurements
 
-All times are in seconds, from the command to the linked program, with `-O0`. The edits change the body of one function (`bench/17-projects.py` for Jolt Physics and Bullet, `bench/07-edits.sh` for RocksDB). After an edit, GCC compiles the files that include the edited one, as Make would. The three compilers took turns. Each time is the middle of three runs, except for the full builds with GCC and, in WSL2, the edits of RocksDB, which are single runs. A dash means that the program did not build or that there is no measurement.
+All times are in seconds, from the command to the linked program, with `-O0` where the heading does not name another level. The edits change the body of one function (`bench/17-projects.py` for Jolt Physics and Bullet, `bench/07-edits.sh` for RocksDB). After an edit, GCC compiles the files that include the edited one, as Make would. The three compilers took turns. Each time is the middle of three runs, except for the full builds with GCC and, in WSL2, the edits of RocksDB, which are single runs. A dash means that the program did not build or that there is no measurement.
 
 The programs of all compilers gave the same output. For Jolt Physics that is its own test program with 85,957 assertions.
 
@@ -24,6 +24,42 @@ Intel Core i7-7700, 32 GB of memory, Ubuntu 24.04, with nothing else running. Th
 | Bullet, function edit | 0.81 | 0.96 | **0.09** |
 | Bullet, header that few files use | 1.28 | 0.96 | **0.08** |
 | Bullet, header that all files use | 16.5 | 0.96 | **0.08** |
+
+## 12 threads with `-O3`
+
+AMD Ryzen 5 5600X, 32 GB of memory, Ubuntu 24.04, with nothing else running. The times of gccwerk are from the x86-64 package of version 0.1.2 and the middle of three runs. GCC made each build and edit once. RocksDB is built with `examples/simple_example.cc`, Jolt Physics with its unit tests and Bullet with its hello world.
+
+| | GCC 16.2 | gccwerk | |
+|---|---:|---:|---:|
+| RocksDB 10.10.1, full build, 337 files | 187 | **38.4** | 4.9x |
+| RocksDB, function edit in `coding.cc` | 0.67 | **0.13** | 5.0x |
+| RocksDB, function edit in `version_set.cc` | 16.1 | **2.52** | 6.4x |
+| RocksDB, function edit in `db_impl.cc` | 17.0 | **2.75** | 6.2x |
+| RocksDB, header `slice.h`, 319 files | 187 | **11.3** | 17x |
+| Jolt Physics, full build, 248 files | 72.7 | **19.0** | 3.8x |
+| Jolt Physics, function edit | 3.14 | **0.50** | 6.3x |
+| Jolt Physics, header that 6 files use | 7.24 | **0.62** | 12x |
+| Jolt Physics, header that all files use | 73.1 | **9.13** | 8.0x |
+| Bullet, full build, 174 files | 18.4 | **2.91** | 6.3x |
+| Bullet, function edit | 1.63 | **0.19** | 8.6x |
+| Bullet, header that 8 files use | 2.13 | **0.68** | 3.1x |
+| Bullet, header that 157 files use | 17.4 | **2.02** | 8.6x |
+
+A full build leaves out what the program cannot reach. With `GCCPLUS_KEEP_UNUSED=1` it compiles everything, as GCC does (one run each).
+
+| Full build | GCC 16.2 | All code kept | | Reachable code | |
+|---|---:|---:|---:|---:|---:|
+| RocksDB | 187 | 44.9 | 4.2x | **38.4** | 4.9x |
+| Jolt Physics | 72.7 | 20.2 | 3.6x | **19.0** | 3.8x |
+| Bullet | 18.4 | 8.81 | 2.1x | **2.91** | 6.3x |
+
+The programs of both compilers compute the same results and run equally fast. These programs come from a compiler with the same source as the package. Each time is the middle of seven runs. The one of RocksDB is the middle of six link orders with four runs each, because the place of the code in memory alone changes it by up to 4 %.
+
+| Program, `-O3` | GCC 16.2 | gccwerk |
+|---|---:|---:|
+| RocksDB, 500,000 writes, 700,000 reads and three scans | 1.428 | 1.426 |
+| Jolt Physics performance test, `ConvexVsMesh`, one thread | 1.276 | 1.286 |
+| Bullet, 1,134 bodies, 260 steps | 1.177 | 1.182 |
 
 ## 8 threads in WSL2
 
