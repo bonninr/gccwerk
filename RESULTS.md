@@ -61,6 +61,17 @@ The programs of both compilers compute the same results and run equally fast. Th
 | Jolt Physics performance test, `ConvexVsMesh`, one thread | 1.276 | 1.286 |
 | Bullet, 1,134 bodies, 260 steps | 1.177 | 1.182 |
 
+## 8 threads on a Core i7-14700K
+
+Intel Core i7-14700K with 8 threads on 8 performance cores, with the x86-64 package of version 0.1.2. Full builds. The times of gccwerk are the middle of three runs, GCC made each build once. RocksDB has 349 files here, with another small program.
+
+| | GCC 16.2, `-O3` | gccwerk, `-O3` | | GCC 16.2, `-O0` | gccwerk, `-O0` | |
+|---|---:|---:|---:|---:|---:|---:|
+| RocksDB 10.10.1 | 117 | **33.9** | 3.5x | 85.3 | **13.7** | 6.2x |
+| Jolt Physics, unit tests | 47.6 | **17.3** | 2.8x | 31.4 | **5.85** | 5.4x |
+| Jolt Physics, hello world | 24.3 | **5.46** | 4.4x | 18.5 | **3.15** | 5.9x |
+| Bullet, hello world | 14.2 | **2.64** | 5.4x | 5.53 | **1.90** | 2.9x |
+
 ## 8 threads in WSL2
 
 Intel Core i7-9700, 8 GB of memory, Ubuntu 24.04 in WSL2. GCC, FTLC and the edits of RocksDB were measured with an earlier version of gccwerk. The other times are from the compiler with a profile, as `build.sh` makes it.
