@@ -346,14 +346,14 @@ done
 "$G" -stop -objdir self.o -- s.cc > /dev/null 2>&1
 if [ $c = 0 ]; then echo "ok: identical, file that includes itself"; else bad=1; echo "WRONG: identical, file that includes itself"; head -c 3000 log; fi
 # The server ends without its object directory, or after some time without a call
-servers() { pgrep -f -- "$1" | wc -l; }
+servers() { local f all; all=$(for f in /proc/[0-9]*/cmdline; do tr '\0' ' ' < "$f"; echo; done 2> /dev/null); grep -c -- "$1" <<< "$all"; } # containers have no pgrep
 for how in directory idle; do
   if [ $how = idle ]; then idle='-idle 0.1'; else idle=; fi
   for level in -O0 -O3; do
     "$G" $idle -objdir "$D/end-$how$level" -o end -- -std=c++20 -pthread $level a.cc b.cc > log 2>&1; before=$(servers "end-$how$level")
     [ $how = directory ] && rm -r "$D/end-$how$level"
     for n in $(seq 30); do left=$(servers "end-$how$level"); [ "$left" = 0 ] && break; sleep 1; done
-    if [ "$before" -gt 0 ] && [ "$left" = 0 ]; then echo "ok: the server ends, $how $level"; else bad=1; echo "WRONG: the server ends, $how $level: $before before, $left left"; pgrep -af "end-$how$level" | head; fi
+    if [ "$before" -gt 0 ] && [ "$left" = 0 ]; then echo "ok: the server ends, $how $level"; else bad=1; echo "WRONG: the server ends, $how $level: $before before, $left left"; head -c 1000 log; fi
   done
 done
 exit $bad

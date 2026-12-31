@@ -15,7 +15,7 @@
 
 gccwerk is a fork of GCC for the edit and test cycle. It applies the ideas of Clangwerk to GCC and builds RocksDB, a project of 337 files, **9.7 times faster** than standard GCC in debug mode on 8 threads. After you edit a function in one of its largest files, the new program is ready in **0.2 to 0.3 s**, **35 to 50 times faster** than with GCC.
 
-Optimised builds are fast too. With `-O3` on 12 threads, the same project builds in **38 s** instead of 187 s, and the program runs as fast as the one from GCC.
+Optimised builds are fast too. With `-O3` on 12 threads, the same project builds in **29 s** instead of 165 s, an edit in its largest files takes **0.4 to 0.6 s** after the first one, and the program runs as fast as the one from GCC.
 
 It consists of a patch to the C++ front end of GCC 16.2, a server that keeps parsed headers in memory between builds, and the [mold](https://github.com/rui314/mold) linker. You call it like a compiler, with your flags and all your source files. The program is called `gccplus`.
 
@@ -43,25 +43,24 @@ A dash means that the program did not build. Each edit changes the body of one f
 
 ### Optimised builds
 
-The same with `-O3` on 12 threads, from the x86-64 package of version 0.1.2.
+The same with `-O3` on 12 threads, with version 0.1.3. After the first edit of a function in a file, a compiler stays ready for this file, so the next edits are faster.
 
 | | GCC 16.2 | gccwerk |
 |---|---:|---:|
-| RocksDB, function edit in `coding.cc` | 0.67 s | **0.13 s** |
-| RocksDB, function edit in `db_impl.cc` | 17.0 s | **2.75 s** |
-| RocksDB, header that 319 files use | 187 s | **11.3 s** |
-| RocksDB, full build | 187 s | **38.4 s** |
-| Jolt Physics, function edit | 3.14 s | **0.50 s** |
-| Jolt Physics, header that 6 files use | 7.24 s | **0.62 s** |
-| Jolt Physics, header that all files use | 73.1 s | **9.13 s** |
-| Jolt Physics, full build | 72.7 s | **19.0 s** |
-| Bullet, function edit | 1.63 s | **0.19 s** |
-| Bullet, header that 157 files use | 17.4 s | **2.02 s** |
-| Bullet, full build | 18.4 s | **2.91 s** |
+| RocksDB, function edit in `coding.cc` | 0.66 s | **0.09 s**, first edit 0.14 s |
+| RocksDB, function edit in `version_set.cc` | 15.7 s | **0.55 s**, first edit 2.71 s |
+| RocksDB, function edit in `db_impl.cc` | 16.5 s | **0.37 s**, first edit 2.02 s |
+| RocksDB, header that 319 files use | 165 s | **1.29 s** |
+| RocksDB, full build | 165 s | **28.5 s** |
+| Jolt Physics, function edit | 3.04 s | **0.21 s**, first edit 0.53 s |
+| Jolt Physics, header that 6 files use | 7.16 s | **0.28 s** |
+| Jolt Physics, header that all files use | 63.2 s | **7.12 s** |
+| Jolt Physics, full build | 63.7 s | **17.4 s** |
+| Bullet, function edit | 1.59 s | **0.11 s**, first edit 0.20 s |
+| Bullet, header that 157 files use | 15.2 s | **1.36 s** |
+| Bullet, full build | 15.8 s | **2.40 s** |
 
-gccwerk leaves out code that the program cannot reach. RocksDB is built with a small example, Jolt Physics with its unit tests and Bullet with its hello world. The less of a library a program uses, the faster the build. The gain also depends on the machine: on a Core i7-14700K with 8 threads, these full builds are 2.8 to 5.4 times faster than with GCC. [RESULTS.md](RESULTS.md#12-threads-with--o3) also has the times with all code kept, and the speed of the programs.
-
-The source in this repository is ahead of the package. Once a file has been edited, the next function edits in it take **0.37 s** in `db_impl.cc` and **0.55 s** in `version_set.cc`, and the edit of the header that 319 files use takes **1.29 s**. [The comparison with version 0.1.2](RESULTS.md#12-threads-with--o3-after-version-012) has all rows.
+gccwerk leaves out code that the program cannot reach. RocksDB is built with a small example, Jolt Physics with its unit tests and Bullet with its hello world. The less of a library a program uses, the faster the build. The gain also depends on the machine: on a Core i7-14700K with 8 threads, these full builds are 2.8 to 5.4 times faster than with GCC with version 0.1.2. [RESULTS.md](RESULTS.md#12-threads-with--o3) also says which edits are the fast ones, and has the speed of the programs.
 
 ## Quick start
 
