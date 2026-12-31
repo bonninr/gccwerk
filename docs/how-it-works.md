@@ -26,7 +26,7 @@ With `-O1` and higher, most of the time goes to the optimiser, and shared header
 
 - **Only what the program reaches.** After parsing, each compiler writes a list of its functions and variables and of what they use, and waits. When all lists are there, the server walks from `main`, the constructors of global objects and the names that libraries, assembly and linker sections can use. The compilers then go on with what the walk found and drop the rest.
 - **One file optimises each shared function**, for all files whose copy would come out the same.
-- **After an edit, finished functions stay.** The whole file compiles again, but a function whose input to the optimiser is the same as before keeps its machine code. This needs code that does not depend on the other variables of the file. GCC addresses variables from an anchor in each file on arm64, POWER, RISC-V and LoongArch, so there the whole file is optimised again.
+- **After an edit, finished functions stay.** The whole file compiles again, but a function whose input to the optimiser is the same as before keeps its machine code. This needs code that does not depend on the other variables of the file. On processors other than x86-64, GCC addresses variables from an anchor in each file, so there the whole file is optimised again.
 - **The order in which files go on** follows the amount of code that is left, largest first.
 
 The compilers that wait need memory. When less than a fifth of the memory is free, further files end after their list and start again later. Those that took over a second to read do so below a tenth.

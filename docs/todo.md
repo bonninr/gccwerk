@@ -8,7 +8,7 @@ Performance comes first. These wait:
 - Static libraries in the link line
 - Full builds with `-identical` faster than plain GCC: files with the same first headers could share them
 - `-gsplit-dwarf`, `--coverage` and `-flto` with `-identical`
-- Edits with `-O1` and higher on arm64, POWER, RISC-V and LoongArch: keep finished functions there too
+- Edits with `-O1` and higher on processors other than x86-64: keep finished functions there too
 - Full builds with `-O3` of programs that use most of their code: passes before inlining repeat for functions of shared headers, 11 % of the work in RocksDB and 7 % in Jolt Physics
 - The compiler with its code in the order in which it runs, about 4 % faster
 - The test suite of RocksDB

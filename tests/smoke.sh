@@ -183,7 +183,7 @@ thread_local Counts counts;
 void clear() { counts = {}; counts.first = 2; for (int i = 0; i < 8; ++i) counts.all[i] = i; }
 void fill(float *p, int n, float by) { for (int i = 0; i < n; ++i) p[i] = i * by + 0.25f; counts.used = weight(n); }
 H
-# With section anchors, code depends on the other variables of its file, so no function keeps its code (arm64, POWER, RISC-V, LoongArch)
+# With section anchors, code depends on the other variables of its file, so no function keeps its code (all but x86-64)
 if "$P" -O3 -Q --help=optimizers 2> /dev/null | grep -q -- '-fsection-anchors.*enabled'; then anchors=1; echo "with section anchors: edits compile whole files"; else anchors=; fi
 o() { # expected output, name, what the messages contain
   (cd opt && timeout "${LIMIT:-60}" "$G" -v -o app -- -std=c++20 -O3 a.cc b.cc) > log 2>&1; c=$?; r=$(opt/app 2>&1)

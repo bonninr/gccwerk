@@ -153,7 +153,7 @@ gccwerk is for the edit and test cycle of C++ programs. Use GCC for release buil
 - It builds programs from C++ files. C files and static libraries need a call of `gcc` or `ar`.
 - All files share one set of flags.
 - A new function, or a change outside of functions, compiles the whole file.
-- With `-O1` and higher, an edit reads the whole file again and optimises the functions that changed. On arm64, POWER, RISC-V and LoongArch it optimises the whole file.
+- With `-O1` and higher, an edit reads the whole file again and optimises the functions that changed. On processors other than x86-64 it optimises the whole file.
 - An optimised program has no functions that nothing uses. To call one from a debugger or to look it up with `dlsym`, build with `-rdynamic` or with the environment variable `GCCPLUS_KEEP_UNUSED=1`.
 - An error in a shared header goes to `layers.log`. The files that include the header then show it.
 
