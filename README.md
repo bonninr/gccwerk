@@ -85,7 +85,7 @@ Go to your project and give `gccplus` your compiler flags and all the source fil
 gccplus -o app -- -std=c++20 -Iinclude src/*.cpp -lpthread && ./app
 ```
 
-The first call leaves a server running, which makes the next builds fast. `gccplus -stop` in the same folder ends it.
+The first call leaves a server running, which makes the next builds fast. `gccplus -stop` in the same folder ends it. It also ends when its object directory is deleted.
 
 ## Options
 
@@ -101,6 +101,7 @@ Options for `gccplus` come before the `--`. Everything after it goes to GCC and 
 | `-fresh` | Ignore earlier builds |
 | `-once` | Exit after one build |
 | `-stop` | End the server |
+| `-idle` | Minutes without a build after which the server ends by itself, never by default |
 | `-v` | Print timings |
 | `-version` | Print the version |
 

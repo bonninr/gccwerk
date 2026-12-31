@@ -1,6 +1,6 @@
 // gccplus: fast C++ builds for quick iteration, made from GCC and mold.
 //
-//   gccplus [-j N] [-o app] [-objdir DIR] [-v] [-once] [-fresh] [-exact] [-identical] -- <g++ flags> a.cc b.cc ... [libraries]
+//   gccplus [-j N] [-o app] [-objdir DIR] [-v] [-once] [-fresh] [-exact] [-identical] [-idle MINUTES] -- <g++ flags> a.cc b.cc ... [libraries]
 //   gccplus -stop [-objdir DIR]
 //
 // The first call starts a server. It keeps cc1plus processes in memory, called layers, that have parsed the shared
@@ -215,6 +215,7 @@ static struct {
   string objdir = "gccplus.o", out = "a.out";
   unsigned jobs = std::max(1u, std::thread::hardware_concurrency());
   bool verbose = false, once = false, fresh = false, stop = false;
+  double idle = 0; // minutes without a call after which the server ends, 0 for never
   vector<string> flags, libs, sources, dirs;
   string gcc = "g++", mold = "mold";
   string libraries;              // of the GCC in the package. Programs look there for libstdc++
@@ -2093,6 +2094,7 @@ static void parse(const vector<string> &args) {
     else if (a == "-stop") g.stop = true;
     else if (a == "-exact") g.exact = true;
     else if (a == "-identical") g.identical = true;
+    else if (a == "-idle" && i + 1 < args.size()) g.idle = atof(args[++i].c_str());
     else if (a == "-version") puts("gccplus " GCCPLUS_VERSION ", made from GCC 16.2.0"), exit(0);
     else fprintf(stderr, "gccplus: unknown option %s\n", a.c_str()), exit(2);
   }
@@ -2153,7 +2155,7 @@ int main(int argc, char **argv) {
   if (const char *c = getenv("GCCPLUS_CXX")) g.gcc = c, g.libraries.clear();
   vector<string> args(argv + 1, argv + argc);
   parse(args);
-  if (!g.stop && g.sources.empty()) return fprintf(stderr, "usage: gccplus [-j N] [-o app] [-objdir DIR] [-v] [-once] [-fresh] [-exact] [-identical] -- <g++ flags> a.cc b.cc ... [libraries]\n"), 2;
+  if (!g.stop && g.sources.empty()) return fprintf(stderr, "usage: gccplus [-j N] [-o app] [-objdir DIR] [-v] [-once] [-fresh] [-exact] [-identical] [-idle MINUTES] -- <g++ flags> a.cc b.cc ... [libraries]\n"), 2;
   if (const char *f = g.identical ? identical::unsupported() : nullptr) return fprintf(stderr, "gccplus: -identical does not support %s\n", f), 2;
   fs::create_directories(g.objdir);
   if (g.fresh) // also no code from before
@@ -2169,7 +2171,11 @@ int main(int argc, char **argv) {
   }
   // The call without -v and -fresh: a server for other flags or files has to end.
   string call;
-  for (auto &a : args) if (a != "-v" && a != "-fresh") call += a, call += '\0';
+  for (size_t i = 0, own = 1; i < args.size(); ++i) { // own: before the --
+    if (args[i] == "--") own = 0;
+    if (own && args[i] == "-idle") ++i;
+    else if (!own || (args[i] != "-v" && args[i] != "-fresh")) call += args[i], call += '\0';
+  }
   if (g.identical) call += identical::environment();
   sockaddr_un where{AF_UNIX, {}};
   const string name = g.objdir + "/server";
@@ -2178,7 +2184,7 @@ int main(int argc, char **argv) {
   auto request = [&](char kind) -> int { // 0 or 1 is the result of a build, -1 without a server
     int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (connect(s, reinterpret_cast<sockaddr *>(&where), sizeof where)) return close(s), -1;
-    send_all(s, string(1, kind) + (g.verbose ? 'v' : '-') + call), shutdown(s, SHUT_WR);
+    send_all(s, string(1, kind) + (g.verbose ? 'v' : '-') + std::to_string(g.idle) + '\0' + call), shutdown(s, SHUT_WR);
     string r = receive_all(s);
     close(s);
     if (r.empty() || r[0] == '?') return -1;
@@ -2197,19 +2203,36 @@ int main(int argc, char **argv) {
   dup2(null, 0), dup2(log, 1), dup2(log, 2);
   prepare();
   g.listener = l;
-  for (;;) {
+  // Nobody can call a server whose socket is gone, for example with its directory. An inode alone can come back in a new file.
+  struct stat own{};
+  stat(name.c_str(), &own);
+  auto reachable = [&] {
+    struct stat s;
+    if (stat(name.c_str(), &s)) return errno != ENOENT && errno != ENOTDIR;
+    return s.st_ino == own.st_ino && s.st_dev == own.st_dev && s.st_ctim.tv_sec == own.st_ctim.tv_sec && s.st_ctim.tv_nsec == own.st_ctim.tv_nsec;
+  };
+  for (double last = now();;) {
+    if (pollfd p{l, POLLIN, 0}; poll(&p, 1, 5000) <= 0) {
+      const bool mine = reachable();
+      if (mine && (g.idle <= 0 || now() - last < g.idle * 60)) continue;
+      identical::end(), drop_layers(0);
+      if (mine) unlink(name.c_str());
+      return 0;
+    }
     int c = accept4(l, nullptr, nullptr, SOCK_CLOEXEC);
     if (c < 0) continue;
     string r = receive_all(c);
-    if (r.size() < 2) { close(c); continue; }
-    if (r[0] == 's' || r.substr(2) != call) {
+    const size_t text = r.find('\0');
+    if (r.size() < 2 || text == string::npos) { close(c); continue; }
+    if (r[0] == 's' || r.substr(text + 1) != call) {
       identical::end(), drop_layers(0), unlink(name.c_str()), send_all(c, "?"), close(c);
       return 0;
     }
-    g.verbose = r[1] == 'v', g.say.clear();
+    g.verbose = r[1] == 'v', g.idle = atof(r.c_str() + 2), g.say.clear();
     bool ok = g.identical ? identical::build() : build();
     send_all(c, (ok ? "0" : "1") + g.say), close(c);
     if (g.identical) identical::prepare();
     else if (ok) save_owners(), live::save(), refresh();
+    last = now();
   }
 }
