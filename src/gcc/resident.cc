@@ -35,6 +35,8 @@
 #include "ssa.h"
 #include "cpplib.h"
 #include "ipa-utils.h"
+#include "opts.h"
+#include "options.h"
 #include "resident.h"
 #include <sys/mman.h>
 #include <poll.h>
@@ -1861,6 +1863,61 @@ ask_what_is_reached (void)
   unreached = gone.length ();
 }
 
+/* Gives F the level LEVEL, as its attribute "optimize" would.  */
+static void
+use_level (tree f, const char *level)
+{
+  static tree options, target;
+  if (!options)
+    {
+      cl_optimization now;
+      cl_optimization_save (&now, &global_options, &global_options_set);
+      tree target_now = build_target_option_node (&global_options, &global_options_set);
+      parse_optimize_options (tree_cons (NULL_TREE, build_string (strlen (level), level), NULL_TREE), true);
+      options = build_optimization_node (&global_options, &global_options_set);
+      target = build_target_option_node (&global_options, &global_options_set);
+      if (target == target_now)
+	target = NULL_TREE;
+      cl_optimization_restore (&global_options, &global_options_set, &now);
+      cl_target_option_restore (&global_options, &global_options_set, TREE_TARGET_OPTION (target_now));
+    }
+  DECL_FUNCTION_SPECIFIC_OPTIMIZATION (f) = options;
+  if (target)
+    DECL_FUNCTION_SPECIFIC_TARGET (f) = target;
+}
+
+/* The functions that make and end the global objects of the file run once and have no code of the user.  With -O2 and -O3 a
+   copy of each constructor and destructor would go into them, for each object.  Here they call them, unless a copy is
+   smaller than the call.  */
+static void
+lower_run_once (void)
+{
+  static const char *const level = getenv ("GCCPLUS_ONCE_LEVEL") ? getenv ("GCCPLUS_ONCE_LEVEL") : "1";
+  if (optimize < 2 || !*level)
+    return;
+  hash_set<cgraph_node *> once;
+  auto_vec<cgraph_node *> all;
+  cgraph_node *n;
+  FOR_EACH_DEFINED_FUNCTION (n)
+    if (tree d = n->decl; DECL_ARTIFICIAL (d) && !n->alias && !n->thunk && !DECL_FUNCTION_SPECIFIC_OPTIMIZATION (d)
+	&& (DECL_STATIC_CONSTRUCTOR (d) || DECL_STATIC_DESTRUCTOR (d)
+	    || (DECL_NAME (d) && startswith (IDENTIFIER_POINTER (DECL_NAME (d)), "__tcf_"))))
+      once.add (n), all.safe_push (n);
+  for (unsigned i = 0, first = all.length (); i < first; i++)
+    for (cgraph_edge *e = all[i]->callees; e; e = e->next_callee)
+      if (cgraph_node *f = e->callee; f->definition && !TREE_PUBLIC (f->decl) && !f->address_taken && DECL_NAME (f->decl)
+	  && startswith (IDENTIFIER_POINTER (DECL_NAME (f->decl)), "__static_initialization_and_destruction"))
+	{
+	  bool only = true;
+	  for (cgraph_edge *c = f->callers; c; c = c->next_caller)
+	    only = only && once.contains (c->caller);
+	  if (only && !once.add (f))
+	    all.safe_push (f);
+	}
+  for (cgraph_node *f : all)
+    use_level (f->decl, level);
+}
+
 static bool
 before_optimizations (void)
 {
@@ -1881,6 +1938,8 @@ before_optimizations (void)
 	;
       bitmap_obstack_release (NULL);
     }
+  if (unit >= 0 && !seen_error ())
+    lower_run_once ();
   return as_before ();
 }
 
