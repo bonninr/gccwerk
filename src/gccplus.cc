@@ -161,6 +161,7 @@ struct Text { // of a file on disk
   string base;           // the text of the shared headers in memory, if it is another one
   uint64_t base_key = 0; // its key
 };
+static constexpr int max_layers = 10, first_fd = 64;
 struct File {
   string path;
   uint64_t key = 0;            // what the object was made from
@@ -171,7 +172,8 @@ struct File {
   int layer = 0;               // where it started the first time, see layer_of
   uint64_t includes = 0;       // its first #include lines
   bool plain = false;          // compiles without the shared headers
-  bool alone = false;          // so too, but in a compiler that is in memory
+  int most = max_layers;       // starts from this layer at the latest: 0 to share no headers, 1 for those of the system
+  bool fits = false;           // compiled with shared headers once, so an error now is one of the file
   bool built = false;
   uint64_t headers = 0;        // the part of the key for what it includes
   bool base = false;           // the object from before the first edit is in N.base.o, for functions from headers
@@ -196,7 +198,6 @@ struct Layer {
 #ifndef GCCPLUS_VERSION
 #define GCCPLUS_VERSION "development"
 #endif
-static constexpr int max_layers = 10, first_fd = 64;
 static struct {
   string objdir = "gccplus.o", out = "a.out";
   unsigned jobs = std::max(1u, std::thread::hardware_concurrency());
@@ -1180,15 +1181,16 @@ static bool add(size_t i) {
   if (graphs.size() < g.files.size()) graphs.resize(g.files.size());
   graphs[i].reset(), again.erase(i);
   string b;
-  uint32_t head[4];
-  if (!read_file(object(i, ".log.nothrow.graph"), b) || b.size() < 16) return false;
-  memcpy(head, b.data(), 16);
-  auto [d, n, u, r] = head;
-  if (b.size() != 16 + 8ull * n + 4ull * (d + 1) + 4ull * u + 4ull * r + d) return false;
+  uint32_t head[5];
+  if (!read_file(object(i, ".log.nothrow.graph"), b) || b.size() < sizeof head) return false;
+  memcpy(head, b.data(), sizeof head);
+  auto [d, n, u, r, words] = head;
+  if (b.size() != sizeof head + 8ull * (n + words) + 4ull * (d + 1) + 4ull * u + 4ull * r + d) return false;
   auto x = std::make_unique<Graph>();
-  const char *at = b.data() + 16;
+  const char *at = b.data() + sizeof head;
   auto take = [&](auto &v, size_t k) { v.resize(k), memcpy(v.data(), at, k * sizeof v[0]), at += k * sizeof v[0]; };
-  take(x->names, n), take(x->first, d + 1), take(x->uses, u), take(x->roots, r), take(x->kinds, d);
+  vector<uint64_t> in_asm;
+  take(x->names, n), take(in_asm, words), take(x->first, d + 1), take(x->uses, u), take(x->roots, r), take(x->kinds, d);
   x->seen.assign(d, false);
   for (uint32_t k = 0; k < d; ++k) {
     if (!x->kinds[k]) continue;
@@ -1196,6 +1198,7 @@ static bool add(size_t i) {
     places.push_back({uint32_t(i), k, head_of}), head_of = places.size() - 1;
   }
   graphs[i] = std::move(x);
+  for (uint64_t h : in_asm) root(h);
   return true;
 }
 static void answer(size_t i, uint32_t what) {
@@ -1331,8 +1334,10 @@ static void start_job(Jobs &jobs, size_t place, int layer) {
     if (f.includes == includes) layer = std::min(layer, f.layer ? f.layer : layer_of(f));
     if (f.includes == includes) f.layer = layer;
   }
-  if (g.optimised && !f.plain && (f.alone = f.alone || misfit(f))) layer = std::min(layer, 0);
-  if (layer < 0 || f.plain || (!f.alone && (f.plain = misfit(f))) ||
+  if (g.optimised && !f.plain && f.most && misfit(f)) f.most = 0;
+  layer = std::min(layer, f.most);
+  if (g.optimised && f.layer > layer && layer > 0) f.layer = layer;
+  if (layer < 0 || f.plain || (f.most && (f.plain = misfit(f))) ||
       !ask(layer, {f.try_part ? "F" : f.keep ? "K" : "C", std::to_string(i), f.path, f.made, object(i, ".log"), object(i, ".notes"), f.try_part ? f.edits : "", object(i, ".names"), g.bodies ? g.objdir + "/bodies.txt" : ""}))
     jobs.plain.push_back(i);
   else jobs.running.insert(i);
@@ -1371,9 +1376,8 @@ static void graph_ready(Jobs &jobs, size_t i) {
   if (live::known) { live::start_at(i), live::answer(i, 1); return; }
   live::read_libraries();
   static const double least = getenv("GCCPLUS_LEAST_MEMORY") ? atof(getenv("GCCPLUS_LEAST_MEMORY")) : 0.2;
-  static double lowest = 1;
-  lowest = std::min(lowest, free_memory());
-  if (free_memory() < least) { live::answer(i, 3); return; } // what it uses is known, and that is enough for now
+  // What it uses is known, and that is enough for now. A file that took long to read stays while there is some memory.
+  if (free_memory() < (now() - g.files[i].start < 1 ? least : least / 2)) { live::answer(i, 3); return; }
   jobs.waiting.insert(i);
 }
 static void go_on_waiting(Jobs &jobs, bool all_started) {
@@ -1413,8 +1417,10 @@ static void finish_job(Jobs &jobs, const string &m) {
   // Saved during a background compile: what it made is of no use, and what was there before still is.
   string text;
   const bool late = jobs.background && (!read_file(f.path, text) || text != f.reads);
-  if (status && g.optimised && !f.alone && !late) { // perhaps because of the shared headers
-    f.alone = true, unlink(f.made.c_str()), leave_claims({i});
+  if (!status) f.fits = true;
+  if (status && g.optimised && f.most && !late && !f.fits) { // perhaps because of the shared headers
+    if (g.verbose) g.say += log;
+    f.most = std::min(f.layer, f.most) / 2, unlink(f.made.c_str()), leave_claims({i});
     jobs.next.push_back(jobs.todo.size()), jobs.todo.push_back(i), jobs.begun.push_back(false);
     return;
   }
@@ -1437,7 +1443,7 @@ static void care_for_plain(Jobs &jobs, size_t limit) {
     File &f = g.files[i];
     g.say += p->log;
     f.time = now() - f.start;
-    if (!p->good || !plain_result(i)) { jobs.good = false; continue; }
+    if (!p->good || !plain_result(i)) { jobs.good = false, f.most = max_layers; continue; }
     if (string o; live::on() && read_file(object(i), o)) live::names_of(object(i), o, false);
     if (g.verbose && f.plain) g.say += "a macro of the shared headers changes in " + f.path + "\n";
     else if (g.verbose) {
@@ -1522,7 +1528,7 @@ static void start_early(int layer) {
   if (static size_t looked = 0; looked != g.layers.size()) {
     looked = g.layers.size(), g.words.clear();
     for (size_t p = 0; p < early->todo.size(); ++p)
-      if (!early->begun[p] && misfit(g.files[early->todo[p]])) (g.optimised ? g.files[early->todo[p]].alone : g.files[early->todo[p]].plain) = true, start_job(*early, p, layer);
+      if (!early->begun[p] && misfit(g.files[early->todo[p]])) g.optimised ? void(g.files[early->todo[p]].most = 0) : void(g.files[early->todo[p]].plain = true), start_job(*early, p, layer);
     g.words.clear();
   }
   care_for_plain(*early, g.jobs - 1);

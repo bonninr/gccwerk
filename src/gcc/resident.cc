@@ -1022,41 +1022,51 @@ start_process (void)
   ggc_start_process ();
 }
 
-/* Puts the code of the compiler on large pages, which all forks share.  The processor then finds its addresses faster.  */
-extern "C" char __executable_start[] __attribute__ ((weak)), etext[] __attribute__ ((weak));
+/* Puts the code and the constants of the compiler on large pages, which all forks share.  The processor then finds their
+   addresses faster.  */
+extern "C" char __executable_start[] __attribute__ ((weak));
 
 static void
 move_code (void)
 {
 #if defined (__x86_64__) || defined (__aarch64__)
   const uintptr_t large = 2 << 20;
-  if (!__executable_start || !etext || getenv ("GCCPLUS_SMALL_PAGES"))
+  if (!__executable_start || getenv ("GCCPLUS_SMALL_PAGES"))
     return;
-  uintptr_t from = 0, to = 0;
-  /* The part of the file that is code.  */
+  struct { uintptr_t from, to; bool code; } parts[8];
+  int count = 0;
+  /* The parts of the file that nobody writes to.  */
   if (FILE *f = fopen ("/proc/self/maps", "r"))
     {
       char line[4400], rights[8];
-      unsigned long a, b;
-      while (fgets (line, sizeof line, f))
-	if (sscanf (line, "%lx-%lx %7s", &a, &b, rights) == 3 && rights[2] == 'x' && a <= (uintptr_t) etext - 1
-	    && b >= (uintptr_t) etext)
-	  from = a, to = b;
+      unsigned long a, b, place, node, own = 0;
+      unsigned major, minor;
+      while (count < 8 && fgets (line, sizeof line, f))
+	if (sscanf (line, "%lx-%lx %7s %lx %x:%x %lu", &a, &b, rights, &place, &major, &minor, &node) == 7 && node)
+	  {
+	    if (a == (uintptr_t) __executable_start)
+	      own = node;
+	    if (node == own && rights[1] != 'w')
+	      parts[count++] = { a, b, rights[2] == 'x' };
+	  }
       fclose (f);
     }
-  from = (from + large - 1) & -large, to &= -large;
-  if (from >= to)
-    return;
-  const size_t size = to - from;
-  char *room = (char *) mmap (NULL, size + large, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-  if (room == (char *) MAP_FAILED)
-    return;
-  char *copy = (char *) (((uintptr_t) room + large - 1) & -large);
-  madvise (copy, size, MADV_HUGEPAGE);
-  memcpy (copy, (char *) from, size);
-  __builtin___clear_cache (copy, copy + size);
-  if (!mprotect (copy, size, PROT_READ | PROT_EXEC))
-    mremap (copy, size, size, MREMAP_MAYMOVE | MREMAP_FIXED, (void *) from);
+  for (int i = 0; i < count; i++)
+    {
+      const uintptr_t from = (parts[i].from + large - 1) & -large, to = parts[i].to & -large;
+      if (from >= to)
+	continue;
+      const size_t size = to - from;
+      char *room = (char *) mmap (NULL, size + large, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+      if (room == (char *) MAP_FAILED)
+	return;
+      char *copy = (char *) (((uintptr_t) room + large - 1) & -large);
+      madvise (copy, size, MADV_HUGEPAGE);
+      memcpy (copy, (char *) from, size);
+      __builtin___clear_cache (copy, copy + size);
+      if (!mprotect (copy, size, parts[i].code ? PROT_READ | PROT_EXEC : PROT_READ))
+	mremap (copy, size, size, MREMAP_MAYMOVE | MREMAP_FIXED, (void *) from);
+    }
 #endif
 }
 
@@ -1619,6 +1629,21 @@ ask_what_is_reached (void)
   auto_vec<uint64_t> names;
   for (unsigned k = 0; k < nodes.length (); k++)
     names.safe_push (TREE_PUBLIC (nodes[k]->decl) ? hash_symbol (nodes[k]) : 0);
+  /* What the text of an asm outside of functions names.  It needs no place in this file.  */
+  auto_vec<uint64_t> in_asm;
+  for (asm_node *a = symtab->first_asm_symbol (); a; a = safe_as_a<asm_node *> (a->next))
+    if (tree s = TREE_CODE (a->asm_str) == ASM_EXPR ? ASM_STRING (a->asm_str) : a->asm_str; TREE_CODE (s) == STRING_CST)
+      for (const char *p = TREE_STRING_POINTER (s), *end = p + TREE_STRING_LENGTH (s); p < end; p++)
+	if (ISALPHA (*p) || *p == '_')
+	  {
+	    const char *e = p;
+	    while (e < end && (ISALNUM (*e) || *e == '_'))
+	      e++;
+	    char *word = xstrndup (p, e - p);
+	    in_asm.safe_push (hash_name (word) | 1);
+	    free (word);
+	    p = e;
+	  }
   /* The definitions that other files can use come with a mark.  */
   auto_vec<uint8_t> kinds;
   for (unsigned k = 0; k < defined; k++)
@@ -1626,11 +1651,12 @@ ask_what_is_reached (void)
 		     : !DECL_COMDAT (nodes[k]->decl) ? 1 : nodes[k]->forced_by_abi ? 3 : 2);
   const char *path = concat (nothrow_path, ".graph", NULL);
   FILE *f = fopen (path, "w");
-  const uint32_t head[4] = { defined, nodes.length (), uses.length (), roots.length () };
+  const uint32_t head[5] = { defined, nodes.length (), uses.length (), roots.length (), in_asm.length () };
   if (!f)
     fatal_error (UNKNOWN_LOCATION, "cannot write %qs: %m", path);
   fwrite (head, sizeof head, 1, f);
   fwrite (names.address (), 8, names.length (), f);
+  fwrite (in_asm.address (), 8, in_asm.length (), f);
   fwrite (first.address (), 4, first.length (), f);
   fwrite (uses.address (), 4, uses.length (), f);
   fwrite (roots.address (), 4, roots.length (), f);

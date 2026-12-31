@@ -114,6 +114,23 @@ printf '#include "t.h"\nint calls() { return ask(new Calls); }\n' > thunks/b.cc
 printf '#include "t.h"\nstruct Plain : Following { int z = 0; };\nint inherits() { return ask(new Plain) + ask(new Ends); }\n' > thunks/c.cc
 (cd thunks && "$G" -once -fresh -v -o app -- -std=c++20 a.cc b.cc c.cc) > log 2>&1; thunks/app; c=$?
 if [ $c = 151 ] && ! grep -q 'internal compiler\|compile again' log; then echo "ok: thunks of a template"; else bad=1; echo "WRONG: thunks of a template: $c"; head -c 3000 log; fi
+# The same with a template that one file instantiates for all
+mkdir -p explicit; cat > explicit/t.h <<'H'
+#pragma once
+struct First { virtual ~First() {} int x = 1; };
+struct Second { virtual ~Second() {} virtual int f(int) = 0; int y = 2; };
+struct Pair : First, Second { int f(int n) override { return n + 1; } };
+template <class B> struct Loud : B { ~Loud() override { ++count; } int f(int n) override { return B::f(n) + 10; } static inline int count = 0; };
+extern template struct Loud<Pair>;
+inline int early() { Loud<Pair> l; Second *s = &l; return s->f(1); }
+int other();
+H
+printf '#include "t.h"\nint main() { int n = early(); n += other(); return n + Loud<Pair>::count; }\n' > explicit/a.cc
+printf '#include "t.h"\ntemplate struct Loud<Pair>;\nint other() { Second *s = new Loud<Pair>; int r = s->f(2); delete s; return r; }\n' > explicit/b.cc
+for o in -O0 -O2; do
+  (cd explicit && "$G" -once -fresh -v -o app -- -std=c++20 $o a.cc b.cc) > log 2>&1; explicit/app; c=$?
+  if [ $c = 27 ] && ! grep -q 'internal compiler' log; then echo "ok: explicit instantiation $o"; else bad=1; echo "WRONG: explicit instantiation $o: $c"; head -c 3000 log; fi
+done
 # The register costs that the compiler knows from earlier instructions are those that it would find again
 cat > costs.cc <<'H'
 #include <algorithm>
@@ -198,6 +215,8 @@ cat > reach/a.cc <<'H'
 #include <cstdio>
 extern int __start_numbers[], __stop_numbers[];
 int by_name(int);
+asm(".data\n.balign 8\n.weak only_in_asm\n.globl from_asm\nfrom_asm: .quad only_in_asm\n.text");
+extern "C" int (*from_asm)(int);
 int main() {
   int n = 0, r = 0;
   for (int *p = __start_numbers; p < __stop_numbers; ++p) n += *p;
@@ -207,7 +226,7 @@ int main() {
 #else
   r = by_name(4);
 #endif
-  printf("%d %d %d %d %d\n", c_library(3), from_library(3), n, r, Table<long>().get() /*more*/);
+  printf("%d %d %d %d %d %d\n", c_library(3), from_library(3), n, r, from_asm(5), Table<long>().get() /*more*/);
 }
 H
 cat > reach/b.cc <<'H'
@@ -219,6 +238,7 @@ std::unique_ptr<Base> make() { return std::make_unique<Other>(); }
 int called_from_c(int x) { return x + 100; }
 namespace part { int callback(int x) { return x + 200; } }
 int by_name(int x) { return x + 300; }
+extern "C" int only_in_asm(int x) { return x + 400; }
 void hook() { called_from_c(1); puts("hook"); }
 static int one __attribute__((section("numbers"), used)) = 11;
 static int two __attribute__((section("numbers"), used)) = 22;
@@ -233,11 +253,25 @@ h() { # expected output, name, a function, 1 if the program has it, options
   s=$(nm reach/app | grep -c " $3\$")
   if [ "$c $r $s" = "0 $1 $4" ]; then echo "ok: what the program reaches, $2"; else bad=1; echo "WRONG: what the program reaches, $2: got $c $r $s, expected 0 $1 $4"; head -c 3000 log; fi
 }
-h 'hook 1103 2203 33 304 13 ' build _Z4idlei 0
-sed -i 's|/\*more\*/|+ make()->get()|' reach/a.cc; h 'hook 1103 2203 33 304 31 ' 'edit that uses more' _Z4idlei 1
-sed -i 's|make()->get()|idle(1)|' reach/a.cc; h 'hook 1103 2203 33 304 18 ' 'another function' _Z4idlei 1
-sed -i 's|+ idle(1)||' reach/a.cc; h 'hook 1103 2203 33 304 13 ' 'all exported' _Z4idlei 1 -rdynamic
+h 'hook 1103 2203 33 304 405 13 ' build _Z4idlei 0
+sed -i 's|/\*more\*/|+ make()->get()|' reach/a.cc; h 'hook 1103 2203 33 304 405 31 ' 'edit that uses more' _Z4idlei 1
+sed -i 's|make()->get()|idle(1)|' reach/a.cc; h 'hook 1103 2203 33 304 405 18 ' 'another function' _Z4idlei 1
+sed -i 's|+ idle(1)||' reach/a.cc; h 'hook 1103 2203 33 304 405 13 ' 'all exported' _Z4idlei 1 -rdynamic
 (cd reach && "$G" -stop -- a.cc b.cc) > /dev/null 2>&1
+# A header that the file does not include has already used the template that the file specializes
+rm -rf special && mkdir special
+printf '#pragma once\ntemplate <class T> struct Name { static int get() { return 1; } };\n' > special/first.h
+printf '#pragma once\n#include <vector>\n#include "first.h"\ninline int use() { return Name<int>::get(); }\nint special();\n' > special/second.h
+printf '#include "second.h"\n#include <cstdio>\nint more();\nint main() { printf("%%d %%d\\n", special(), more()); }\n' > special/a.cc
+printf '#include "second.h"\n#include "first.h"\nint more() { return int(std::vector<int>(3).size()); }\n' > special/b.cc
+printf '#include "first.h"\ntemplate <> int Name<int>::get() { return 2; }\nint special() { return Name<int>::get(); }\n' > special/c.cc
+s() { # expected output, name
+  (cd special && timeout "${LIMIT:-60}" "$G" -v -o app -- -std=c++20 -O2 a.cc b.cc c.cc) > log 2>&1; c=$?; r=$(special/app 2>&1)
+  if [ "$c $r" = "0 $1" ]; then echo "ok: specialization, $2"; else bad=1; echo "WRONG: specialization, $2: got $c $r, expected 0 $1"; head -c 3000 log; fi
+}
+s '2 3' build; grep -q 'after instantiation' log || { bad=1; echo 'WRONG: specialization, build: it did not start again'; }
+sed -i 's/return 2/return 4/' special/c.cc; s '4 3' edit
+(cd special && "$G" -stop -- a.cc b.cc c.cc) > /dev/null 2>&1
 # A file that includes itself: the text below its includes counts above them too
 cat > s.cc <<'H'
 #ifndef INSIDE

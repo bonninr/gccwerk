@@ -12,13 +12,28 @@ Most functions of the headers are not used in a given file. The layer takes thes
 
 Some headers have an error without the text before them. While a layer loads, a copy of the process waits a few headers behind. When a header has an error, that copy goes on without it. The files that need such a header read it themselves.
 
-A file that defines macros before its includes can see other text in a header. `gccplus` finds these files and compiles them without shared headers, next to the others. A file that has an error with the shared headers compiles that way too.
+A file that defines macros before its includes can see other text in a header. `gccplus` finds these files and compiles them without shared headers, next to the others. A file that has an error with the shared headers starts again with fewer of them, and in the end without any.
 
 ## One copy of each function
 
 An inline or template function of a header is needed in many files. The first compiler that needs it claims it in a table in shared memory and compiles it. The others only refer to it. When the linker misses a function after an edit, the file that uses it compiles again.
 
 Functions with forced inlining are the exception. Each file inlines them, as with plain GCC, and lists the ones that it copied.
+
+## Optimised builds
+
+With `-O1` and higher, most of the time goes to the optimiser, and shared headers save little of it. Four things reduce that work:
+
+- **Only what the program reaches.** After parsing, each compiler writes a list of its functions and variables and of what they use, and waits. When all lists are there, the server walks from `main`, the constructors of global objects and the names that libraries, assembly and linker sections can use. The compilers then go on with what the walk found and drop the rest.
+- **One file optimises each shared function**, for all files whose copy would come out the same.
+- **After an edit, finished functions stay.** The whole file compiles again, but a function whose input to the optimiser is the same as before keeps its machine code.
+- **The order in which files go on** follows the amount of code that is left, largest first.
+
+The compilers that wait need memory. When less than a fifth of the memory is free, further files end after their list and start again later. Those that took over a second to read do so below a tenth.
+
+An edit can use a function that was left out. The server finds it in the lists, and the file with that function compiles again.
+
+Everything stays in the program when other code could look for it by name: shared libraries, `-rdynamic`, `-r`, linker scripts, plugins, coverage and link-time optimisation. The environment variable `GCCPLUS_KEEP_UNUSED=1` does the same for any program, for example to call unused functions from a debugger.
 
 ## Function edits
 
