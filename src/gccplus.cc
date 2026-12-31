@@ -1125,7 +1125,7 @@ static void start_at(size_t i) {
   walk();
 }
 // The names that an object or a library has, and those that it lacks.
-static void names_of(const string &file, string_view o, bool all) {
+static void names_of(string_view o, bool all) {
   if (o.size() < sizeof(Elf64_Ehdr) || o.substr(0, 4) != ELFMAG) return;
   auto *e = reinterpret_cast<const Elf64_Ehdr *>(o.data());
   if (e->e_shoff + e->e_shnum * sizeof(Elf64_Shdr) > o.size()) return;
@@ -1152,9 +1152,9 @@ static void read_library(const string &path, const vector<string> &dirs, int dep
     for (size_t at = 8; at + 60 <= text.size();) {
       const size_t size = strtoul(text.c_str() + at + 48, nullptr, 10);
       string part = text.substr(at + 60, size); // for the alignment
-      names_of(path, part, true), at += 60 + size + size % 2;
+      names_of(part, true), at += 60 + size + size % 2;
     }
-  } else if (text.starts_with(ELFMAG)) names_of(path, text, true);
+  } else if (text.starts_with(ELFMAG)) names_of(text, true);
   else if (text.size() < 65536) // a script of the linker that names the libraries
     for (auto &w : words_of(text)) {
       if (w[0] == '/') read_library(w, dirs, depth + 1);
@@ -1451,7 +1451,7 @@ static void care_for_plain(Jobs &jobs, size_t limit) {
     g.say += p->log;
     f.time = now() - f.start;
     if (!p->good || !plain_result(i)) { jobs.good = false, f.most = max_layers; continue; }
-    if (string o; live::on() && read_file(object(i), o)) live::names_of(object(i), o, false);
+    if (string o; live::on() && read_file(object(i), o)) live::names_of(o, false);
     if (g.verbose && f.plain) g.say += "a macro of the shared headers changes in " + f.path + "\n";
     else if (g.verbose) {
       string log;
