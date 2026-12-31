@@ -59,7 +59,9 @@
 #include "ipa-modref-tree.h"
 #include "ipa-modref.h"
 #include "resident.h"
+#if __has_include (<execinfo.h>) /* not in musl */
 #include <execinfo.h>
+#endif
 #include <sys/mman.h>
 #include <poll.h>
 #include <spawn.h>
@@ -2097,8 +2099,10 @@ known_of (cgraph_node *n)
 static void
 show_calls (int)
 {
+#if __has_include (<execinfo.h>)
   void *all[64];
   backtrace_symbols_fd (all, backtrace (all, 64), 2);
+#endif
   _exit (77);
 }
 
