@@ -9,6 +9,9 @@
      B number path object log notes list    the same for new bodies of functions in headers, see resident_read_bodies
      Z                          stop all compilers
      K ...                      the same after an edit, see keep_mode
+     E number path object log notes list    to a compiler that stays, see stay
+
+   With a number in its tenth field, C leaves a compiler that stays, on the socket after those of the layers.
 
    Fields end with a null byte.  Answers: "R errors pid" from a new layer, "D number status user kernel faults" after a compiler,
    "X pid" when the next layer ended.  */
@@ -23,6 +26,9 @@
 #include "c-family/c-common.h"
 #include "c-family/c-pragma.h"
 #include "cgraph.h"
+#include "tree-pass.h"
+#include "context.h"
+#include "pass_manager.h"
 #include "toplev.h"
 #include "output.h"
 #include "target.h"
@@ -37,7 +43,23 @@
 #include "ipa-utils.h"
 #include "opts.h"
 #include "options.h"
+#include "cfghooks.h"
+#include "cfgloop.h"
+#include "dominance.h"
+#include "value-range.h"
+#include "alloc-pool.h"
+#include "symbol-summary.h"
+#include "sreal.h"
+#include "ipa-cp.h"
+#include "ipa-prop.h"
+#include "symtab-thunks.h"
+#include "symtab-clones.h"
+#include "tree-nested.h"
+#include "ipa-fnsummary.h"
+#include "ipa-modref-tree.h"
+#include "ipa-modref.h"
 #include "resident.h"
+#include <execinfo.h>
 #include <sys/mman.h>
 #include <poll.h>
 #include <spawn.h>
@@ -58,6 +80,13 @@ extern void (*symtab_prepare_hook) (void);
 extern void (*symtab_optimized_hook) (void);
 extern bool (*symtab_unit_hook) (void);
 extern void (*symtab_early_hook) (void);
+extern void (*symtab_inlined_hook) (tree);
+extern bool symtab_keep_all;
+extern bool symtab_keep_arguments;
+extern void resident_parse_bodies (void);
+extern const void *resident_last_template (void);
+extern const char *resident_last_template_name (void);
+extern tree *resident_kept_trees (void);
 extern void symtab_wake_1 (symtab_node *);
 static void leave_to_others (vec<symtab_node *> &, bool = false);
 extern void symtab_wake_all (void);
@@ -65,6 +94,8 @@ extern bool symtab_asleep (unsigned, symtab_node **);
 extern void (*compiled_hook) (void);
 extern tree cdtor_comdat_group (tree, tree);
 static void start_process (void);
+static int start_assembler (char *);
+static char **serve (void);
 extern void resident_prepare_functions (void);
 extern bool types_stay;
 
@@ -78,6 +109,12 @@ static const char *notes_path;
 static char *notes;
 static size_t notes_length, notes_room;
 static pid_t assembler = 0;
+static const int most_layers = 10; /* as in gccplus.cc */
+static int stay_place = -1;	/* a compiler of this file stays, with this number */
+static bool again = false;	/* this one goes on from there after an edit */
+bool resident_goes_on = false;	/* the same */
+struct left_function { tree fn; location_t end; };
+static auto_vec<left_function> left_functions;	/* of a compiler that stays: what the program does not reach */
 
 /* One word for each shared function: 40 bits of the hash of its name, and the file that emits it.  The table is in
    memory that the server created.  */
@@ -1389,14 +1426,22 @@ check_macros (const char *p, const char *end, tree fn)
 static void
 resident_read_bodies (const char *list, const char *path)
 {
-  auto_vec<cgraph_node *> functions;
+  auto_vec<left_function> functions;
   cgraph_node *node;
+  auto add = [&] (cgraph_node *n) {
+    function *f = DECL_STRUCT_FUNCTION (n->decl);
+    if (f && !n->alias && !n->thunk && (again ? f->cfg != NULL && !n->clone_of && !n->former_clone_of : DECL_SAVED_TREE (n->decl) != NULL_TREE))
+      functions.safe_push ({ n->decl, f->function_end_locus });
+  };
   FOR_EACH_FUNCTION (node)
-    functions.safe_push (node);
+    add (node);
   symtab_node *sleeper;
-  for (unsigned i = 0; symtab_asleep (i, &sleeper); i++)
-    if (cgraph_node *f = safe_dyn_cast<cgraph_node *> (sleeper))
-      functions.safe_push (f);
+  if (again)
+    functions.safe_splice (left_functions);
+  else
+    for (unsigned i = 0; symtab_asleep (i, &sleeper); i++)
+      if (cgraph_node *f = safe_dyn_cast<cgraph_node *> (sleeper))
+	add (f);
   size_t size;
   char *lines = read_text (list, &size);
   FILE *out = fopen (path, "w");
@@ -1439,12 +1484,9 @@ resident_read_bodies (const char *list, const char *path)
 	};
       const char *known = NULL;	/* the last file name, and whether it is this header */
       bool same = false, any_same = false;
-      for (cgraph_node *node : functions)
+      for (auto [fn, end] : functions)
 	{
-	  tree fn = node->decl;
-	  function *f = DECL_STRUCT_FUNCTION (fn);
-	  if (!f || node->alias || node->thunk || DECL_CLONED_FUNCTION_P (fn) || decl_function_context (fn)
-	      || !DECL_SAVED_TREE (fn) || LAMBDA_FUNCTION_P (fn))
+	  if (!DECL_LANG_SPECIFIC (fn) || DECL_CLONED_FUNCTION_P (fn) || decl_function_context (fn) || LAMBDA_FUNCTION_P (fn))
 	    continue;
 	  const char *file = LOCATION_FILE (DECL_SOURCE_LOCATION (fn));
 	  if (!file)
@@ -1458,7 +1500,7 @@ resident_read_bodies (const char *list, const char *path)
 	  if (!same)
 	    continue;
 	  any_same = true;
-	  const place from = place_of (DECL_SOURCE_LOCATION (fn)), to = place_of (f->function_end_locus);
+	  const place from = place_of (DECL_SOURCE_LOCATION (fn)), to = place_of (end);
 	  bool any = false;
 	  for (change &c : all)
 	    if (before (from, c.from) && !before (to, c.to))
@@ -1468,9 +1510,12 @@ resident_read_bodies (const char *list, const char *path)
 	  if (!any)
 	    continue;
 	  if (linemap_location_from_macro_expansion_p (line_table, DECL_SOURCE_LOCATION (fn))
-	      || linemap_location_from_macro_expansion_p (line_table, f->function_end_locus))
+	      || linemap_location_from_macro_expansion_p (line_table, end))
 	    whole_file ("a function from a macro");
-	  if (!DECL_DECLARED_INLINE_P (fn) || !TREE_PUBLIC (fn) || DECL_REALLY_EXTERN (fn) || DECL_TEMPLATE_INFO (fn)
+	  if ((again ? DECL_DECLARED_INLINE_P (fn) || DECL_COMDAT (fn) || DECL_CONSTRUCTOR_P (fn) || DECL_DESTRUCTOR_P (fn)
+		       || (DECL_VIRTUAL_P (fn) && DECL_THUNKS (fn)) || MAIN_NAME_P (DECL_NAME (fn))
+	       : !DECL_DECLARED_INLINE_P (fn) || !TREE_PUBLIC (fn))
+	      || (DECL_REALLY_EXTERN (fn) && !again) || DECL_TEMPLATE_INFO (fn)
 	      || (DECL_CLASS_SCOPE_P (fn) && CLASSTYPE_TEMPLATE_INFO (DECL_CONTEXT (fn)))
 	      || DECL_DECLARED_CONSTEXPR_P (fn) || DECL_IMMEDIATE_FUNCTION_P (fn) || FNDECL_USED_AUTO (fn)
 	      || DECL_CONSTRUCTOR_P (fn) || DECL_DESTRUCTOR_P (fn) || DECL_DEFAULTED_FN (fn) || DECL_COROUTINE_P (fn)
@@ -1496,7 +1541,10 @@ resident_read_bodies (const char *list, const char *path)
 	}
       /* The layer of a file can be one before this header.  Then the file reads the header itself.  */
       for (change &c : all)
-	if (!c.found && (resident_bodies_mode || any_same))
+	if (!c.found && (resident_bodies_mode || any_same || again) && getenv ("GCCPLUS_TIMES"))
+	  fprintf (stderr, "no function at line %d\n", c.from.line);
+      for (change &c : all)
+	if (!c.found && (resident_bodies_mode || any_same || again))
 	  whole_file ("an edit outside of plain functions");
     }
   if (fclose (out))
@@ -1529,6 +1577,14 @@ resident_next_body (void)
 	TREE_ADDRESSABLE (p) = 0;
 	relayout_decl (p);
       }
+  if (again)
+    for (tree p = DECL_ARGUMENTS (fn); p; p = DECL_CHAIN (p))
+      {
+	if (DECL_HAS_VALUE_EXPR_P (p))
+	  whole_file ("a parameter of an unusual form");
+	TREE_ADDRESSABLE (p) = 0;
+	DECL_NOT_GIMPLE_REG_P (p) = 0;
+      }
   DECL_INITIAL (fn) = NULL_TREE;
   DECL_SAVED_TREE (fn) = NULL_TREE;
   DECL_RESULT (fn) = NULL_TREE;
@@ -1545,7 +1601,7 @@ is_after (tree decl, tree fn)
   if (TREE_CODE (decl) == TEMPLATE_DECL)
     decl = DECL_TEMPLATE_RESULT (decl);
   const location_t loc = DECL_SOURCE_LOCATION (decl);
-  return loc > BUILTINS_LOCATION && !in_main_file (loc)
+  return loc > BUILTINS_LOCATION && (again ? linemap_location_before_p (line_table, loc, bodies_from) : !in_main_file (loc))
 	 && linemap_location_before_p (line_table, DECL_SOURCE_LOCATION (fn), loc);
 }
 
@@ -1570,7 +1626,8 @@ static tree
 check_use (tree *tp, int *, void *data)
 {
   tree fn = (tree) data, t = *tp;
-  if (VAR_OR_FUNCTION_DECL_P (t) && t != fn && DECL_NAMESPACE_SCOPE_P (t))
+  if (VAR_OR_FUNCTION_DECL_P (t) && t != fn && DECL_NAMESPACE_SCOPE_P (t)
+      && !DECL_ARTIFICIAL (t)) /* the first use declares such a one */
     {
       if (DECL_LANG_SPECIFIC (t) && DECL_TEMPLATE_INFO (t))
 	{
@@ -1578,7 +1635,11 @@ check_use (tree *tp, int *, void *data)
 	    whole_file ("a template from after the function");
 	}
       else if (is_after (t, fn))
-	whole_file ("a declaration from after the function");
+	{
+	  if (phase[0])
+	    fprintf (stderr, "after it: %s\n", IDENTIFIER_POINTER (DECL_NAME (t)));
+	  whole_file ("a declaration from after the function");
+	}
     }
   return NULL_TREE;
 }
@@ -1590,7 +1651,7 @@ resident_check_body (tree fn)
     return;
   cp_walk_tree_without_duplicates (&DECL_SAVED_TREE (fn), check_use, fn);
   /* Callers have no exception handling for a function that does not throw.  */
-  if (was_nothrow && !TREE_NOTHROW (fn))
+  if (was_nothrow && !TREE_NOTHROW (fn) && !again)
     whole_file ("a function can throw now");
   if (!resident_bodies_mode)
     return;
@@ -1744,6 +1805,56 @@ write_calls (void)
   return false;
 }
 
+/* What the file defines and what each definition uses, for the server.  */
+struct table_place { uint32_t table, function; uint64_t key; };
+struct slot_call { uint32_t from, unused; uint64_t key; };
+struct reach_graph
+{
+  uint32_t defined;
+  auto_vec<uint64_t> names, in_asm;
+  auto_vec<uint32_t> first, uses, roots;
+  auto_vec<uint8_t> kinds;
+  auto_vec<table_place> tables;
+  auto_vec<slot_call> calls;
+  hash_map<tree, uint32_t> place;	/* of the definitions */
+  auto_vec<uint64_t> left_out;		/* what was not reached */
+};
+static reach_graph *graph;
+
+static uint32_t
+ask_server (void)
+{
+  const char *path = concat (nothrow_path, ".graph", NULL);
+  FILE *f = fopen (path, "w");
+  if (!f)
+    fatal_error (UNKNOWN_LOCATION, "cannot write %qs: %m", path);
+  reach_graph &g = *graph;
+  const uint32_t head[7] = { g.defined, g.names.length (), g.uses.length (), g.roots.length (), g.in_asm.length (), g.tables.length (), g.calls.length () };
+  fwrite (head, sizeof head, 1, f);
+  fwrite (g.names.address (), 8, g.names.length (), f);
+  fwrite (g.in_asm.address (), 8, g.in_asm.length (), f);
+  fwrite (g.first.address (), 4, g.first.length (), f);
+  fwrite (g.uses.address (), 4, g.uses.length (), f);
+  fwrite (g.roots.address (), 4, g.roots.length (), f);
+  fwrite (g.kinds.address (), 1, g.kinds.length (), f);
+  fwrite (g.tables.address (), sizeof (table_place), g.tables.length (), f);
+  fwrite (g.calls.address (), sizeof (slot_call), g.calls.length (), f);
+  fclose (f);
+  char text[32];
+  snprintf (text, sizeof text, "G %d", unit);
+  say (text);
+  const pid_t parent = getppid ();
+  uint32_t answer;
+  while (!(answer = __atomic_load_n (&answers[unit], __ATOMIC_ACQUIRE)))
+    {
+      timespec most = { 1, 0 };
+      syscall (SYS_futex, &answers[unit], FUTEX_WAIT, 0, &most, NULL, 0);
+      if (getppid () != parent)
+	_exit (1);
+    }
+  return answer;
+}
+
 /* The program has code that nothing in it can reach, from its start on.  That is known when all files are parsed: this one
    says what each of its symbols uses, and waits for the names that count.  What is left out here becomes a declaration.  */
 static void
@@ -1751,12 +1862,9 @@ ask_what_is_reached (void)
 {
   hash_map<symtab_node *, uint32_t> place;
   auto_vec<symtab_node *> nodes;
-  auto_vec<uint32_t> first, uses, roots;
-  struct table_place { uint32_t table, function; uint64_t key; };
-  auto_vec<table_place> tables;
-  auto_vec<unsigned> places; /* of these, in the initializer */
-  struct call { uint32_t from, unused; uint64_t key; };
-  auto_vec<call> calls;
+  graph = new reach_graph;
+  auto &[defined, names, in_asm, first, uses, roots, kinds, tables, calls, definitions, left_out] = *graph;
+  auto_vec<unsigned> places; /* of the functions in the initializers of the tables */
   auto number = [&] (symtab_node *n) {
     bool there;
     uint32_t &k = place.get_or_insert (n, &there);
@@ -1768,10 +1876,11 @@ ask_what_is_reached (void)
   FOR_EACH_SYMBOL (n)
     if (n->definition)
       number (n);
-  const unsigned defined = nodes.length ();
+  defined = nodes.length ();
   for (unsigned k = 0; k < defined; k++)
     {
       n = nodes[k];
+      definitions.put (n->decl, k);
       first.safe_push (uses.length ());
       if (cgraph_node *f = dyn_cast<cgraph_node *> (n))
 	for (cgraph_edge *e = f->callees; e; e = e->next_callee)
@@ -1821,11 +1930,9 @@ ask_what_is_reached (void)
 	roots.safe_push (k);
     }
   first.safe_push (uses.length ());
-  auto_vec<uint64_t> names;
   for (unsigned k = 0; k < nodes.length (); k++)
     names.safe_push (TREE_PUBLIC (nodes[k]->decl) ? hash_symbol (nodes[k]) : 0);
   /* What the text of an asm outside of functions names.  It needs no place in this file.  */
-  auto_vec<uint64_t> in_asm;
   for (asm_node *a = symtab->first_asm_symbol (); a; a = safe_as_a<asm_node *> (a->next))
     if (tree s = TREE_CODE (a->asm_str) == ASM_EXPR ? ASM_STRING (a->asm_str) : a->asm_str; TREE_CODE (s) == STRING_CST)
       for (const char *p = TREE_STRING_POINTER (s), *end = p + TREE_STRING_LENGTH (s); p < end; p++)
@@ -1840,39 +1947,12 @@ ask_what_is_reached (void)
 	    p = e;
 	  }
   /* The definitions that other files can use come with a mark.  */
-  auto_vec<uint8_t> kinds;
   for (unsigned k = 0; k < defined; k++)
     kinds.safe_push (!TREE_PUBLIC (nodes[k]->decl) || DECL_EXTERNAL (nodes[k]->decl) ? 0
 		     : !DECL_COMDAT (nodes[k]->decl) ? 1 : nodes[k]->forced_by_abi ? 3 : 2);
-  const char *path = concat (nothrow_path, ".graph", NULL);
-  FILE *f = fopen (path, "w");
   for (uint64_t key : member_slots)
     calls.safe_push ({ ~0u, 0, key });
-  const uint32_t head[7] = { defined, nodes.length (), uses.length (), roots.length (), in_asm.length (), tables.length (), calls.length () };
-  if (!f)
-    fatal_error (UNKNOWN_LOCATION, "cannot write %qs: %m", path);
-  fwrite (head, sizeof head, 1, f);
-  fwrite (names.address (), 8, names.length (), f);
-  fwrite (in_asm.address (), 8, in_asm.length (), f);
-  fwrite (first.address (), 4, first.length (), f);
-  fwrite (uses.address (), 4, uses.length (), f);
-  fwrite (roots.address (), 4, roots.length (), f);
-  fwrite (kinds.address (), 1, kinds.length (), f);
-  fwrite (tables.address (), sizeof (table_place), tables.length (), f);
-  fwrite (calls.address (), sizeof (call), calls.length (), f);
-  fclose (f);
-  char text[32];
-  snprintf (text, sizeof text, "G %d", unit);
-  say (text);
-  const pid_t parent = getppid ();
-  uint32_t answer;
-  while (!(answer = __atomic_load_n (&answers[unit], __ATOMIC_ACQUIRE)))
-    {
-      timespec most = { 1, 0 };
-      syscall (SYS_futex, &answers[unit], FUTEX_WAIT, 0, &most, NULL, 0);
-      if (getppid () != parent)
-	_exit (1);
-    }
+  const uint32_t answer = ask_server ();
   if (answer == 3) /* too many wait */
     _exit (78);
   if (answer != 1 && answer != 4) /* all of it */
@@ -1888,6 +1968,7 @@ ask_what_is_reached (void)
 	TREE_ADDRESSABLE (abort_fndecl) = 1;
 	TREE_CONSTANT (value) = 1;
 	changed.add (v);
+	left_out.safe_push (tables[i].key);
       }
   for (varpool_node *v : changed)
     {
@@ -1897,7 +1978,15 @@ ask_what_is_reached (void)
   auto_vec<symtab_node *> gone;
   for (unsigned k = 0; k < defined; k++)
     if (kinds[k] && !is_reached (names[k]))
-      gone.safe_push (nodes[k]);
+      {
+	gone.safe_push (nodes[k]), left_out.safe_push (names[k]);
+	if (cgraph_node *f = dyn_cast<cgraph_node *> (nodes[k]); stay_place >= 0 && f && !f->alias && !f->thunk
+	    && DECL_STRUCT_FUNCTION (f->decl) && in_main_file (DECL_SOURCE_LOCATION (f->decl)))
+	  {
+	    left_functions.safe_push ({ f->decl, DECL_STRUCT_FUNCTION (f->decl)->function_end_locus });
+	    *resident_kept_trees () = tree_cons (f->decl, DECL_ARGUMENTS (f->decl), *resident_kept_trees ());
+	  }
+      }
   if (gone.length ())
     leave_to_others (gone, true);
   for (symtab_node *n : gone)
@@ -1968,10 +2057,302 @@ lower_run_once (void)
     use_level (f->decl, level);
 }
 
+/* An edit of a file often comes after another edit of the same file, and most of the work is as before.  So a copy of the
+   compiler stays when the early passes have changed each function, before the first pass that looks at all of them.  For
+   the next edit, a fork of it gives the edited functions their new bodies and goes on from there.  What the early passes
+   have used of the old body must be the same: no copy of it is in a caller, and callers know the same about it.  All else
+   that is not simple is for a compiler that starts from the headers.  */
+static hash_set<tree> *copied;		/* functions with copies in others */
+static hash_map<tree, int> *declared;	/* what the declarations say, before the passes add to it */
+
+static void
+note_copy (tree fn)
+{
+  copied->add (DECL_ORIGIN (fn));
+}
+
+static int
+flags_of (tree fn)
+{
+  return TREE_READONLY (fn) | DECL_PURE_P (fn) << 1 | DECL_LOOPING_CONST_OR_PURE_P (fn) << 2 | TREE_THIS_VOLATILE (fn) << 3
+	 | TREE_NOTHROW (fn) << 4 | DECL_IS_MALLOC (fn) << 5;
+}
+
+/* What callers of N can know about it.  */
+static char *
+known_of (cgraph_node *n)
+{
+  char *text;
+  size_t size;
+  FILE *f = open_memstream (&text, &size);
+  fprintf (f, "%x %p\n", flags_of (n->decl), (void *) DECL_ATTRIBUTES (n->decl));
+  if (modref_summary *s = get_modref_function_summary (n))
+    s->dump (f);
+  if (value_range r; ipa_return_value_range (r, n->decl))
+    r.dump (f);
+  fclose (f);
+  return text;
+}
+
+static void
+show_calls (int)
+{
+  void *all[64];
+  backtrace_symbols_fd (all, backtrace (all, 64), 2);
+  _exit (77);
+}
+
+static void
+go_on (char **field, hash_set<symtab_node *> &there)
+{
+  again = resident_goes_on = true;
+  signal (SIGSEGV, show_calls), signal (SIGABRT, show_calls);
+  phase[0] = getenv ("GCCPLUS_TIMES") ? processor_time () : 0;
+  int log = open (field[4], O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0644);
+  dup2 (log, 1), dup2 (log, 2);
+  stamp ("start");
+  object_path = xstrdup (field[3]), notes_path = xstrdup (field[5]);
+  unit_known = false;
+  /* The start of the code is still in the buffer of the file.  */
+  const int out = start_assembler (xstrdup (object_path));
+  if (dup3 (out, fileno (asm_out_file), O_CLOEXEC) < 0)
+    whole_file ("no pipe");
+  close (out);
+  global_dc->get_file_cache ().forcibly_evict_file (main_input_filename);
+
+  const unsigned first = patched.length ();
+  gcc_assert (first == next_body);
+  const char *bodies = concat (object_path, ".cc", NULL);
+  resident_read_bodies (field[6], bodies);
+  auto_vec<cgraph_node *> fresh;
+  auto_vec<char *> known;
+  auto_vec<tree> left; /* the program still does not reach these */
+  for (unsigned i = first; i < patched.length (); i++)
+    {
+      cgraph_node *n = cgraph_node::get (patched[i]);
+      if (!n || !n->definition)
+	{
+	  left.safe_push (patched[i]);
+	  DECL_EXTERNAL (patched[i]) = 0;
+	  DECL_ARGUMENTS (patched[i]) = TREE_VALUE (purpose_member (patched[i], *resident_kept_trees ()));
+	  continue;
+	}
+      if (copied->contains (n->decl))
+	whole_file ("a function with copies in others");
+      if (!graph->place.get (n->decl))
+	whole_file ("a function that was not there");
+      fresh.safe_push (n);
+      known.safe_push (n->callers || n->address_taken || n->has_aliases_p () ? known_of (n) : NULL);
+      const int flags = *declared->get (n->decl);
+      TREE_READONLY (n->decl) = flags & 1, DECL_PURE_P (n->decl) = flags >> 1 & 1;
+      DECL_LOOPING_CONST_OR_PURE_P (n->decl) = flags >> 2 & 1, TREE_THIS_VOLATILE (n->decl) = flags >> 3 & 1;
+      DECL_IS_MALLOC (n->decl) = flags >> 5 & 1;
+    }
+  const unsigned edits = fresh.length (), slots = member_slots.length ();
+  const void *last = resident_last_template ();
+  const tree objects = static_aggregates, thread_objects = tls_aggregates;
+  if (!cpp_push_include (parse_in, bodies))
+    whole_file ("cannot read the new bodies");
+  resident_parse_bodies ();
+  unlink (bodies);
+  if (seen_error ())
+    whole_file ("an error");
+  if (last != resident_last_template ())
+    {
+      if (phase[0])
+	fprintf (stderr, "new template: %s\n", resident_last_template_name ());
+      whole_file ("a new template");
+    }
+  if (objects != static_aggregates || thread_objects != tls_aggregates)
+    whole_file ("a new global object");
+  stamp ("parsed");
+  for (tree fn : left)
+    {
+      cgraph_node::get (fn)->remove ();
+      make_external (fn);
+    }
+  if (!fresh.length ())
+    return;
+
+  /* The new bodies use what the file has, what other files have for sure, and what is new inside of them.  */
+  hash_set<symtab_node *> seen;
+  auto_vec<symtab_node *> used;
+  auto use = [&] (symtab_node *n) {
+    if (seen.add (n))
+      return;
+    used.safe_push (n);
+    if (there.contains (n))
+      return;
+    const tree d = n->decl;
+    if (n->definition && decl_function_context (d) && !n->alias && !DECL_COMDAT (d))
+      {
+	if (varpool_node *v = dyn_cast<varpool_node *> (n))
+	  {
+	    if (!v->num_references ())
+	      record_references_in_initializer (d, false);
+	    return;
+	  }
+	if (cgraph_node *f = dyn_cast<cgraph_node *> (n); !f->thunk && !f->analyzed)
+	  {
+	    fresh.safe_push (f);
+	    return;
+	  }
+      }
+    if (n->definition && VAR_P (d) && DECL_IN_CONSTANT_POOL (d))
+      return;
+    if (!n->definition && DECL_EXTERNAL (d) && TREE_PUBLIC (d) && !DECL_COMDAT (d)
+	&& (TREE_CODE (d) == FUNCTION_DECL
+	    ? fndecl_built_in_p (d) || (!DECL_DECLARED_INLINE_P (d) && !DECL_ARTIFICIAL (d) && !(DECL_LANG_SPECIFIC (d) && DECL_TEMPLATE_INFO (d)))
+	    : !DECL_ARTIFICIAL (d) && !(DECL_LANG_SPECIFIC (d) && DECL_TEMPLATE_INFO (d))))
+      return;
+    if (phase[0])
+      fprintf (stderr, "new here: %s\n", n->dump_name ());
+    whole_file ("a function or variable that was not there");
+  };
+  auto references = [&] (symtab_node *n) {
+    ipa_ref *ref = NULL;
+    for (unsigned i = 0; n->iterate_reference (i, ref); i++)
+      use (ref->referred);
+  };
+  for (unsigned i = 0; i < fresh.length (); i++)
+    {
+      fresh[i]->analyze ();
+      for (cgraph_edge *e = fresh[i]->callees; e; e = e->next_callee)
+	use (e->callee);
+      references (fresh[i]);
+    }
+  for (unsigned i = 0; i < used.length (); i++)
+    if (!there.contains (used[i]) && is_a<varpool_node *> (used[i]))
+      references (used[i]);
+  if (fresh.length () > edits)
+    for (cgraph_node *f : fresh)
+      for (cgraph_edge *e = f->callees; e; e = e->next_callee)
+	use (e->callee);
+  nested_function_info::release ();
+
+  /* For the server, the edited functions use this and also what the old bodies used.  */
+  hash_map<int_hash<uint64_t, 0, 1>, uint32_t> place;
+  for (unsigned k = 0; k < graph->names.length (); k++)
+    if (graph->names[k])
+      place.put (graph->names[k], k);
+  auto_vec<uint32_t> more;
+  for (symtab_node *n : used)
+    if (uint32_t *k = graph->place.get (n->decl))
+      more.safe_push (*k);
+    else if (TREE_PUBLIC (n->decl))
+      {
+	bool old;
+	uint32_t &k2 = place.get_or_insert (hash_symbol (n), &old);
+	if (!old)
+	  k2 = graph->names.length (), graph->names.safe_push (hash_symbol (n));
+	more.safe_push (k2);
+      }
+  const uint32_t user = *graph->place.get (fresh[0]->decl);
+  auto_vec<uint32_t> uses;
+  for (unsigned k = 0; k < graph->defined; k++)
+    {
+      const unsigned from = uses.length ();
+      for (unsigned i = graph->first[k]; i < graph->first[k + 1]; i++)
+	uses.safe_push (graph->uses[i]);
+      if (k == user)
+	{
+	  uses.safe_splice (more);
+	  for (unsigned i = 0; i < edits; i++)
+	    uses.safe_push (*graph->place.get (fresh[i]->decl));
+	}
+      graph->first[k] = from;
+    }
+  graph->first[graph->defined] = uses.length ();
+  graph->uses.release ();
+  graph->uses.safe_splice (uses);
+  auto_vec<slot_call> calls;
+  for (cgraph_node *f : fresh)
+    called_slots (f, [&] (uint64_t key) { calls.safe_push ({ user, 0, key }); });
+  unsigned at = 0;
+  while (at < graph->calls.length () && graph->calls[at].from <= user)
+    at++;
+  auto_vec<slot_call> all;
+  for (unsigned i = 0; i < at; i++)
+    all.safe_push (graph->calls[i]);
+  all.safe_splice (calls);
+  for (unsigned i = at; i < graph->calls.length (); i++)
+    all.safe_push (graph->calls[i]);
+  for (unsigned i = slots; i < member_slots.length (); i++)
+    all.safe_push ({ ~0u, 0, member_slots[i] });
+  graph->calls.release ();
+  graph->calls.safe_splice (all);
+  if (const uint32_t answer = ask_server (); answer != 1 && answer != 4)
+    whole_file ("no place for what is reached");
+  for (uint64_t h : graph->left_out)
+    if (is_reached (h))
+      whole_file ("something is used now that this file left out");
+  if (phase[0])
+    phase[1] = phase[2] = processor_time ();
+  stamp ("analysis");
+
+  /* The early passes.  The first ones look at how large the functions are that are called.  */
+  for (cgraph_node *f : fresh)
+    for (cgraph_edge *e = f->callees; e; e = e->next_callee)
+      if (cgraph_node *c = e->callee->ultimate_alias_target (); c->definition && c->analyzed && !c->thunk && there.contains (c)
+	  && gimple_has_body_p (c->decl) && !(ipa_fn_summaries && ipa_fn_summaries->get (c)))
+	{
+	  push_cfun (DECL_STRUCT_FUNCTION (c->decl));
+	  tree before = current_function_decl;
+	  current_function_decl = c->decl;
+	  compute_fn_summary (c, true);
+	  current_function_decl = before;
+	  pop_cfun ();
+	}
+  gimple_register_cfg_hooks ();
+  for (unsigned i = fresh.length (); i-- > 0;)
+    {
+      push_cfun (DECL_STRUCT_FUNCTION (fresh[i]->decl));
+      g->get_passes ()->execute_early_local_passes ();
+      free_dominance_info (CDI_POST_DOMINATORS);
+      free_dominance_info (CDI_DOMINATORS);
+      pop_cfun ();
+    }
+  current_function_decl = NULL_TREE;
+  ipa_free_fn_summary ();
+  ipa_free_size_summary ();
+  for (unsigned i = 0; i < edits; i++)
+    if (char *now = known[i] ? known_of (fresh[i]) : NULL; now && strcmp (known[i], now))
+      {
+	if (phase[0])
+	  fprintf (stderr, "before: %s\nnow: %s\n", known[i], now);
+	whole_file ("a function that its callers know something else about");
+      }
+  stamp ("early passes");
+}
+
 static void
 early_passes_done (void)
 {
   stamp ("early passes");
+  symtab_inlined_hook = NULL;
+  symtab_keep_all = false; /* what was only copied into others goes next */
+  if (stay_place < 0 || seen_error () || warningcount || werrorcount)
+    return;
+  const pid_t p = fork ();
+  if (p)
+    {
+      stamp (p > 0 ? "a compiler stays" : "no compiler stays");
+      return;
+    }
+  /* This one stays.  */
+  layer = most_layers + stay_place;
+  const int null = open ("/dev/null", O_RDWR | O_CLOEXEC);
+  dup2 (null, 1), dup2 (null, 2), dup3 (null, fileno (asm_out_file), O_CLOEXEC);
+  assembler = 0;
+  prctl (PR_SET_CHILD_SUBREAPER, 1);
+  hash_set<symtab_node *> there;
+  symtab_node *n;
+  FOR_EACH_SYMBOL (n)
+    there.add (n);
+  char text[64];
+  snprintf (text, sizeof text, "R 0 %d", (int) getpid ());
+  say (text);
+  go_on (serve (), there);
 }
 
 static bool
@@ -1996,28 +2377,27 @@ before_optimizations (void)
     }
   if (unit >= 0 && !seen_error ())
     lower_run_once ();
-  return as_before ();
+  if (as_before ())
+    return true;
+  if (stay_place >= 0 && graph)
+    {
+      copied = new hash_set<tree>;
+      symtab_inlined_hook = note_copy;
+      symtab_keep_all = true;
+      declared = new hash_map<tree, int>;
+      cgraph_node *n;
+      FOR_EACH_DEFINED_FUNCTION (n)
+	declared->put (n->decl, flags_of (n->decl));
+    }
+  else
+    stay_place = -1;
+  return false;
 }
 
-/* The file of this compiler becomes the main file.  The assembler reads its code from a pipe.  */
-static void
-start_compiler (char **field)
+/* Returns the end of the pipe that the code goes to.  */
+static int
+start_assembler (char *object)
 {
-  types_stay = true;
-  unit = atoi (field[1]);
-  resident_function_mode = field[0][0] == 'F';
-  resident_bodies_mode = field[0][0] == 'B';
-  keep_mode = field[0][0] == 'K' || resident_function_mode || resident_bodies_mode;
-  nothrow_path = concat (field[4], ".nothrow", NULL);
-  read_small ();
-  waiting = false;
-  if (getenv ("GCCPLUS_TIMES"))
-    phase[0] = processor_time ();
-  char *path = xstrdup (field[2]), *object = xstrdup (field[3]);
-  notes_path = xstrdup (field[5]);
-  notes_length = 0;
-  int log = open (field[4], O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0644);
-  dup2 (log, 1), dup2 (log, 2);
   int ends[2];
   if (pipe2 (ends, O_CLOEXEC))
     fatal_error (UNKNOWN_LOCATION, "cannot create a pipe: %m");
@@ -2037,6 +2417,31 @@ start_compiler (char **field)
   if (int e = posix_spawnp (&assembler, args[0], &actions, NULL, args.address (), environ))
     fatal_error (UNKNOWN_LOCATION, "cannot start %qs: %s", args[0], xstrerror (e));
   close (ends[0]);
+  return ends[1];
+}
+
+/* The file of this compiler becomes the main file.  The assembler reads its code from a pipe.  */
+static void
+start_compiler (char **field)
+{
+  types_stay = true;
+  unit = atoi (field[1]);
+  if (field[9] && *field[9] && optimize && debug_info_level == DINFO_LEVEL_NONE && answers)
+    stay_place = atoi (field[9]), symtab_keep_arguments = true;
+  resident_function_mode = field[0][0] == 'F';
+  resident_bodies_mode = field[0][0] == 'B';
+  keep_mode = field[0][0] == 'K' || resident_function_mode || resident_bodies_mode;
+  nothrow_path = concat (field[4], ".nothrow", NULL);
+  read_small ();
+  waiting = false;
+  if (getenv ("GCCPLUS_TIMES"))
+    phase[0] = processor_time ();
+  char *path = xstrdup (field[2]), *object = xstrdup (field[3]);
+  notes_path = xstrdup (field[5]);
+  notes_length = 0;
+  int log = open (field[4], O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0644);
+  dup2 (log, 1), dup2 (log, 2);
+  const int to_assembler = start_assembler (object);
   main_input_filename = path;
   stamp ("start");
   if (resident_function_mode)
@@ -2053,7 +2458,7 @@ start_compiler (char **field)
     }
   if (resident_bodies_mode)
     resident_read_bodies (field[6], path);
-  asm_out_file = fdopen (ends[1], "w");
+  asm_out_file = fdopen (to_assembler, "w");
   setvbuf (asm_out_file, NULL, _IOFBF, 1 << 18);
   targetm.asm_out.file_start ();
   if (claims)
@@ -2072,6 +2477,90 @@ start_compiler (char **field)
     }
   if (!cpp_push_include (parse_in, path))
     fatal_error (UNKNOWN_LOCATION, "cannot read %qs", path);
+}
+
+/* Forks a process for each request until this one is stopped.  Returns the fields of the request in the new process.  */
+static char **
+serve (void)
+{
+  static char text[4200 * 4];
+  if (__gcov_dump && __gcov_reset) /* a layer ends by a signal, and its forks start from zero */
+    __gcov_dump (), __gcov_reset ();
+
+  sigset_t child, before;
+  sigemptyset (&child);
+  sigaddset (&child, SIGCHLD);
+  sigprocmask (SIG_BLOCK, &child, &before);
+  int ended = signalfd (-1, &child, SFD_CLOEXEC | SFD_NONBLOCK);
+  const int max = 1024;
+  static struct { pid_t pid; int unit; } running[max];
+  int count = 0;
+  for (;;)
+    {
+      pollfd both[2] = { { first_fd + layer, POLLIN, 0 }, { ended, POLLIN, 0 } };
+      if (poll (both, 2, -1) < 0)
+	continue;
+      if (both[1].revents)
+	{
+	  signalfd_siginfo info;
+	  while (read (ended, &info, sizeof info) > 0)
+	    ;
+	  int status;
+	  rusage use;
+	  for (pid_t p; (p = wait4 (-1, &status, WNOHANG, &use)) > 0;)
+	    {
+	    bool compiler = false;
+	    for (int i = 0; i < count; i++)
+	      if (running[i].pid == p)
+		{
+		  snprintf (text, sizeof text, "D %d %d %ld %ld %ld", running[i].unit, status,
+			    use.ru_utime.tv_sec * 1000000 + use.ru_utime.tv_usec,
+			    use.ru_stime.tv_sec * 1000000 + use.ru_stime.tv_usec, use.ru_minflt);
+		  running[i] = running[--count];
+		  say (text);
+		  compiler = true;
+		  break;
+		}
+	    if (!compiler && !(WIFSIGNALED (status) && WTERMSIG (status) == SIGUSR1)) /* that is end_trial */
+	      {
+		snprintf (text, sizeof text, "X %d", (int) p);
+		say (text);
+	      }
+	    }
+	}
+      if (!both[0].revents)
+	continue;
+      ssize_t n = recv (first_fd + layer, text, sizeof text - 1, 0);
+      if (n <= 0)
+	_exit (0);
+      text[n] = 0;
+      static char *field[10];
+      memset (field, 0, sizeof field);
+      int fields = 0;
+      for (char *p = text; p < text + n && fields < 10; p += strlen (p) + 1)
+	field[fields++] = p;
+      if (field[0][0] == 'Z')
+	{
+	  for (int i = 0; i < count; i++)
+	    kill (running[i].pid, SIGKILL);
+	  continue;
+	}
+      const bool next = field[0][0] == 'L';
+      pid_t p = fork ();
+      if (p == 0)
+	{
+	  close (ended);
+	  start_process ();
+	  sigprocmask (SIG_SETMASK, &before, NULL);
+	  prctl (PR_SET_PDEATHSIG, SIGKILL);
+	  return field;
+	}
+      if (!next && count < max)
+	{
+	  running[count].pid = p;
+	  running[count++].unit = atoi (field[1]);
+	}
+    }
 }
 
 bool
@@ -2134,95 +2623,21 @@ resident_step (void)
   prctl (PR_SET_CHILD_SUBREAPER, 1);
   say (text);
 
-  if (__gcov_dump && __gcov_reset) /* a layer ends by a signal, and its forks start from zero */
-    __gcov_dump (), __gcov_reset ();
-
-  sigset_t child, before;
-  sigemptyset (&child);
-  sigaddset (&child, SIGCHLD);
-  sigprocmask (SIG_BLOCK, &child, &before);
-  int ended = signalfd (-1, &child, SFD_CLOEXEC | SFD_NONBLOCK);
-  const int max = 1024;
-  static struct { pid_t pid; int unit; } running[max];
-  int count = 0;
-  for (;;)
+  char **field = serve ();
+  if (field[0][0] != 'L')
     {
-      pollfd both[2] = { { first_fd + layer, POLLIN, 0 }, { ended, POLLIN, 0 } };
-      if (poll (both, 2, -1) < 0)
-	continue;
-      if (both[1].revents)
-	{
-	  signalfd_siginfo info;
-	  while (read (ended, &info, sizeof info) > 0)
-	    ;
-	  int status;
-	  rusage use;
-	  for (pid_t p; (p = wait4 (-1, &status, WNOHANG, &use)) > 0;)
-	    {
-	    bool compiler = false;
-	    for (int i = 0; i < count; i++)
-	      if (running[i].pid == p)
-		{
-		  snprintf (text, sizeof text, "D %d %d %ld %ld %ld", running[i].unit, status,
-			    use.ru_utime.tv_sec * 1000000 + use.ru_utime.tv_usec,
-			    use.ru_stime.tv_sec * 1000000 + use.ru_stime.tv_usec, use.ru_minflt);
-		  running[i] = running[--count];
-		  say (text);
-		  compiler = true;
-		  break;
-		}
-	    if (!compiler && !(WIFSIGNALED (status) && WTERMSIG (status) == SIGUSR1)) /* that is end_trial */
-	      {
-		snprintf (text, sizeof text, "X %d", (int) p);
-		say (text);
-	      }
-	    }
-	}
-      if (!both[0].revents)
-	continue;
-      ssize_t n = recv (first_fd + layer, text, sizeof text - 1, 0);
-      if (n <= 0)
-	_exit (0);
-      text[n] = 0;
-      char *field[10] = {};
-      int fields = 0;
-      for (char *p = text; p < text + n && fields < 10; p += strlen (p) + 1)
-	field[fields++] = p;
-      if (field[0][0] == 'Z')
-	{
-	  for (int i = 0; i < count; i++)
-	    kill (running[i].pid, SIGKILL);
-	  continue;
-	}
-      const bool next = field[0][0] == 'L';
-      pid_t p = fork ();
-      if (p == 0)
-	{
-	  close (ended);
-	  start_process ();
-	  sigprocmask (SIG_SETMASK, &before, NULL);
-	  prctl (PR_SET_PDEATHSIG, SIGKILL);
-	  if (!next)
-	    {
-	      start_compiler (field);
-	      return true;
-	    }
-	  layer++;
-	  header_number = 0;
-	  failed_headers = NULL;
-	  say_loader ();
-	  notes_path = xstrdup (field[2]);
-	  notes_length = 0;
-	  if (!cpp_push_include (parse_in, xstrdup (field[1])))
-	    _exit (1);
-	  return true;
-	}
-      if (!next && count < max)
-	{
-	  running[count].pid = p;
-	  running[count++].unit = atoi (field[1]);
-	}
+      start_compiler (field);
+      return true;
     }
+  layer++;
+  header_number = 0;
+  failed_headers = NULL;
+  say_loader ();
+  notes_path = xstrdup (field[2]);
+  notes_length = 0;
+  if (!cpp_push_include (parse_in, xstrdup (field[1])))
+    _exit (1);
+  return true;
 }
 
 void

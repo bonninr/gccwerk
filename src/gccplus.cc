@@ -162,6 +162,7 @@ struct Text { // of a file on disk
   uint64_t base_key = 0; // its key
 };
 static constexpr int max_layers = 10, first_fd = 64;
+static constexpr int max_stay = 3; // compilers that stay for the next edit of a file
 struct File {
   string path;
   uint64_t key = 0;            // what the object was made from
@@ -185,8 +186,20 @@ struct File {
   bool try_part = false;       // compiles now in function mode
   string made;                 // the object that the compiler writes
   bool again = false;          // has a copy of an inlined function that changed
+  int stay = -1;               // compiles now in this compiler, which stayed from an edit before
+  bool moved = false;          // lines moved since that one, and code after the edit still has the old numbers
   size_t size = 0;
   double start = 0, time = 0, user = 0, kernel = 0;
+};
+// A compiler that stays after an edit, see `stay` in resident.cc. The next edit of the file goes on from there.
+struct Stay {
+  size_t file = 0;
+  pid_t pid = 0;       // when it is ready
+  bool good = false;   // the file compiled, and nothing else compiled it since
+  bool made = false;   // by the compiler that runs now
+  string text, bodies; // what it has read: the file, and new bodies of functions in headers
+  uint64_t headers = 0;
+  unsigned used = 0;
 };
 struct Layer {
   int fd = -1;
@@ -221,7 +234,9 @@ static struct {
   struct Body { string hash; bool inlined; };
   std::map<string, Body> applied; // the functions in it. Files compile with them too, for what is inlined
   int listener = -1; // a new call stops work in the background
-  int fds[max_layers][2];
+  int fds[max_layers + max_stay][2];
+  Stay stays[max_stay];
+  string bodies_for;  // what `bodies` has
   pid_t root = 0;
   int claims_fd = -1;
   int reached_fd = -1;       // see live
@@ -497,7 +512,24 @@ static bool hear(int layer, string &m, int wait = -1) {
   return true;
 }
 
+static void drop_stay(int s) {
+  Stay &w = g.stays[s];
+  for (string m; hear(max_layers + s, m, 0);) if (int pid; sscanf(m.c_str(), "R 0 %d", &pid) == 1) w.pid = pid;
+  if (w.pid) kill(w.pid, SIGKILL);
+  w = {};
+}
+// The one that can compile this file now.
+static int stay_of(size_t i) {
+  for (int s = 0; s < max_stay; ++s) {
+    Stay &w = g.stays[s];
+    if (!w.good || w.file != i) continue;
+    for (string m; !w.pid && hear(max_layers + s, m, 0);) if (int pid; sscanf(m.c_str(), "R 0 %d", &pid) == 1) w.pid = pid;
+    if (w.pid) return s;
+  }
+  return -1;
+}
 static void drop_layers(size_t from) {
+  if (from < g.layers.size()) for (int s = 0; s < max_stay; ++s) drop_stay(s);
   for (size_t k = g.layers.size(); k-- > from;) {
     const pid_t p = k ? g.layers[k].pid : g.root;
     if (p && !kill(p, SIGKILL)) {
@@ -575,7 +607,7 @@ static bool start_root() {
   g.root = fork();
   if (g.root == 0) {
     if (!assembler.empty()) setenv("GCCPLUS_AS", assembler.c_str(), 1);
-    for (int k = 0; k < max_layers; ++k) dup2(g.fds[k][1], first_fd + k);
+    for (int k = 0; k < max_layers + max_stay; ++k) dup2(g.fds[k][1], first_fd + k);
     fcntl(g.claims_fd, F_SETFD, 0);
     if (g.answers) fcntl(g.reached_fd, F_SETFD, 0), setenv("GCCPLUS_REACHED", format("%d %zu %zu", g.reached_fd, live_files, live_slots).c_str(), 1);
     setenv("GCCPLUS_FD", std::to_string(first_fd).c_str(), 1);
@@ -812,6 +844,35 @@ static bool make_base(size_t i) {
   return write_file(object(i, ".base.o"), o);
 }
 
+// Which lines of A are not in B, and the other way round, by the algorithm of Myers. False if there are too many.
+static bool find_changes(const string_view *a, size_t n, const string_view *b, size_t m, vector<char> &gone, vector<char> &added) {
+  constexpr int most = 500;
+  gone.assign(n, 0), added.assign(m, 0);
+  vector<vector<int>> all;
+  vector<int> v(2 * most + 3, 0);
+  int *const at = v.data() + most + 1; // by x - y: the largest x
+  int x = 0, y = 0, d = 0;
+  for (;; ++d) {
+    if (d > most) return false;
+    all.push_back(v);
+    bool done = false;
+    for (int k = -d; k <= d && !done; k += 2) {
+      x = k == -d || (k != d && at[k - 1] < at[k + 1]) ? at[k + 1] : at[k - 1] + 1, y = x - k;
+      while (x < int(n) && y < int(m) && a[x] == b[y]) ++x, ++y;
+      at[k] = x, done = x >= int(n) && y >= int(m);
+    }
+    if (done) break;
+  }
+  for (x = int(n), y = int(m); d > 0; --d) {
+    const int *old = all[d].data() + most + 1, k = x - y;
+    const bool down = k == -d || (k != d && old[k - 1] < old[k + 1]);
+    x = old[down ? k + 1 : k - 1], y = x - (down ? k + 1 : k - 1);
+    if (down) { if (y < int(m)) added[y] = 1; }
+    else if (x < int(n)) gone[x] = 1;
+  }
+  return true;
+}
+
 // Where a text differs from the old one, as "line:column-line:column;" from the first new character to after the last.
 // With BOTH, the same place in the old text and "=" come first. Empty if function mode would not do.
 static string find_edits(const string &old_text, const string &new_text, bool both = false) {
@@ -831,7 +892,16 @@ static string find_edits(const string &old_text, const string &new_text, bool bo
   const size_t n = a.size() - p - s, m = b.size() - p - s;
   struct Hunk { size_t a0, a1, b0, b1; };
   vector<Hunk> hunks;
-  if (n * m > 4000000 || !n || !m) hunks.push_back({p, p + n, p, p + m});
+  vector<char> gone, added;
+  if (!n || !m || (n * m > 4000000 && !find_changes(&a[p], n, &b[p], m, gone, added))) hunks.push_back({p, p + n, p, p + m});
+  else if (!gone.empty())
+    for (size_t i = 0, j = 0; i < n || j < m;) {
+      Hunk h{p + i, 0, p + j, 0};
+      while ((i < n && gone[i]) || (j < m && added[j])) if (i < n && gone[i]) ++i; else ++j;
+      h.a1 = p + i, h.b1 = p + j;
+      if (h.a0 == h.a1 && h.b0 == h.b1) ++i, ++j;
+      else hunks.push_back(h);
+    }
   else {
     vector<unsigned> best((n + 1) * (m + 1)); // longest common subsequence
     auto at = [&](size_t i, size_t j) -> unsigned & { return best[i * (m + 1) + j]; };
@@ -867,6 +937,16 @@ static string find_edits(const string &old_text, const string &new_text, bool bo
       }
     return std::pair(least, depth);
   };
+  // Lines next to each other can be in different functions.
+  vector<Hunk> single;
+  for (auto &h : hunks) {
+    bool each = h.a1 - h.a0 == h.b1 - h.b0;
+    for (size_t i = 0; each && i < h.a1 - h.a0; ++i) each = nesting(a, h.a0 + i, h.a0 + i + 1) == nesting(b, h.b0 + i, h.b0 + i + 1);
+    if (!each) { single.push_back(h); continue; }
+    for (size_t i = 0; i < h.a1 - h.a0; ++i)
+      if (a[h.a0 + i] != b[h.b0 + i]) single.push_back({h.a0 + i, h.a0 + i + 1, h.b0 + i, h.b0 + i + 1});
+  }
+  if (single.size() <= 12) hunks = std::move(single);
   string r;
   for (auto &h : hunks) {
     if (directive(a, h.a0, h.a1) || directive(b, h.b0, h.b1)) return "";
@@ -1330,6 +1410,18 @@ static Jobs prepare_jobs(vector<size_t> todo, bool whole, bool background) {
     }
     f.try_part = !f.edits.empty();
     f.keep = only_source;
+    f.stay = -1;
+    if (const int s = g.optimised && !whole && !background && !f.again && f.built && !f.plain ? stay_of(i) : -1; s >= 0)
+      if (Stay &w = g.stays[s]; w.headers == key_of_headers(f) && w.bodies == g.bodies_for) {
+        read_file(f.path, f.reads);
+        if (const string e = find_edits(w.text, f.reads, true); !e.empty()) {
+          write_file(object(i, ".edits"), f.path + "\t" + e + "\n");
+          f.stay = s, f.moved = false, w.used = g.round;
+          unsigned l[8];
+          for (size_t at = 0; at < e.size(); at = e.find(';', at) + 1)
+            f.moved |= sscanf(e.c_str() + at, "%u:%u-%u:%u=%u:%u-%u:%u", l, l + 1, l + 2, l + 3, l + 4, l + 5, l + 6, l + 7) != 8 || l[0] != l[4] || l[2] != l[6];
+        }
+      }
     if (f.try_part) {
       if (string names; access(object(i, ".names").c_str(), R_OK)) {
         names_in(object(i), names);
@@ -1338,7 +1430,17 @@ static Jobs prepare_jobs(vector<size_t> todo, bool whole, bool background) {
       }
     } else if (f.keep) f.keep = f.base || (f.base = make_base(i));
   }
-  leave_claims(todo, g.optimised && !whole && todo.size() > 1);
+  if (g.optimised && todo.size() == 1 && g.files[todo[0]].stay < 0 && g.verbose && getenv("GCCPLUS_TIMES")) {
+    File &f = g.files[todo[0]];
+    const int s = stay_of(todo[0]);
+    g.say += format("from the headers on: whole %d background %d again %d built %d plain %d stay %d", whole, background, f.again, f.built, f.plain, s);
+    if (s >= 0) g.say += format(" headers %d bodies %d edits %s", g.stays[s].headers == key_of_headers(f), g.stays[s].bodies == g.bodies_for, find_edits(g.stays[s].text, f.reads, true).c_str());
+    for (auto &w : g.stays) g.say += format(" (file %zu pid %d good %d made %d)", w.file, int(w.pid), w.good, w.made);
+    g.say += "\n";
+  }
+  vector<size_t> anew;
+  for (size_t i : todo) if (g.files[i].stay < 0) anew.push_back(i);
+  leave_claims(anew, g.optimised && !whole && todo.size() > 1);
   Jobs r;
   r.todo = std::move(todo), r.begun.resize(r.todo.size()), r.background = background;
   return r;
@@ -1377,6 +1479,19 @@ static int layer_of(const File &f) {
       if (auto &own = g.layers[k].headers; std::find(own.begin(), own.end(), h) != own.end()) r = k;
   return r;
 }
+// A place for a compiler of file I that stays: an empty one, or the one that was not used for the longest time.
+static double free_memory();
+static int place_to_stay(const Jobs &jobs, size_t i) {
+  static const bool on = !getenv("GCCPLUS_NO_STAY");
+  if (!on || !g.optimised || g.exact || jobs.todo.size() > 2 || !live::on() || !live::known || free_memory() < 0.3) return -1;
+  int r = 0;
+  for (int s = 0; s < max_stay; ++s) {
+    const bool own = g.stays[s].file == i && g.stays[s].text.size();
+    if (own && !(jobs.background && g.stays[s].good)) return s;
+    if (own ? r == s : g.stays[s].used < g.stays[r].used || (g.stays[r].file == i && g.stays[r].text.size())) r = own ? (s + 1) % max_stay : s;
+  }
+  return r;
+}
 static void start_job(Jobs &jobs, size_t place, int layer) {
   const size_t i = jobs.todo[place];
   File &f = g.files[i];
@@ -1385,6 +1500,13 @@ static void start_job(Jobs &jobs, size_t place, int layer) {
   if (live::on()) g.answers[i] = 0;
   static unsigned number = 0;
   f.made = object(i, format(".new%u.o", ++number).c_str()); // a compiler that was stopped can still write to its own
+  if (f.stay >= 0) {
+    if (ask(max_layers + f.stay, {"E", std::to_string(i), f.path, f.made, object(i, ".log"), object(i, ".notes"), object(i, ".edits")})) {
+      jobs.running.insert(i);
+      return;
+    }
+    f.stay = -1, leave_claims({i});
+  }
   if (!f.try_part) read_file(f.path, f.reads);
   if (g.optimised && layer > 0) {
     uint64_t includes = 1;
@@ -1399,8 +1521,12 @@ static void start_job(Jobs &jobs, size_t place, int layer) {
   if (g.optimised && !f.plain && f.most && misfit(f)) f.most = 0;
   layer = std::min(layer, f.most);
   if (g.optimised && f.layer > layer && layer > 0) f.layer = layer;
+  const int stay = place_to_stay(jobs, i);
+  for (int s = 0; s < max_stay; ++s) if (s == stay || (!jobs.background && g.stays[s].file == i && g.stays[s].text.size())) drop_stay(s);
+  if (stay >= 0) g.stays[stay] = {i, 0, false, true, f.reads, g.bodies_for, 0, g.round};
+  f.moved = false;
   if (layer < 0 || f.plain || (f.most && (f.plain = misfit(f))) ||
-      !ask(layer, {f.try_part ? "F" : f.keep ? "K" : "C", std::to_string(i), f.path, f.made, object(i, ".log"), object(i, ".notes"), f.try_part ? f.edits : "", object(i, ".names"), g.bodies ? g.objdir + "/bodies.txt" : ""}))
+      !ask(layer, {f.try_part ? "F" : f.keep ? "K" : "C", std::to_string(i), f.path, f.made, object(i, ".log"), object(i, ".notes"), f.try_part ? f.edits : "", object(i, ".names"), g.bodies ? g.objdir + "/bodies.txt" : "", stay >= 0 ? std::to_string(stay) : ""}))
     jobs.plain.push_back(i);
   else jobs.running.insert(i);
 }
@@ -1414,6 +1540,14 @@ static void job_done(size_t i) {
     f.part = true;
     return;
   }
+  if (f.stay >= 0 && g.verbose) g.say += "from the compiler that stayed: " + f.path + "\n";
+  if (f.stay < 0)
+    for (int s = 0; s < max_stay; ++s)
+      if (Stay &w = g.stays[s]; w.file == i && w.text.size()) {
+        if (w.made && f.built) w.good = true, w.made = false, w.headers = f.headers;
+        else drop_stay(s);
+      }
+  f.stay = -1;
   if (!f.keep) f.base = false;
   f.part = false, f.text = std::move(f.reads), f.reads.clear();
   unlink(object(i, ".names").c_str());
@@ -1476,6 +1610,14 @@ static void finish_job(Jobs &jobs, const string &m) {
     jobs.todo.push_back(i), jobs.begun.push_back(false);
     return;
   }
+  if (f.stay >= 0 && status) { // not simple enough, so from the headers on
+    unlink(f.made.c_str());
+    if (g.verbose) g.say += log;
+    f.stay = -1, leave_claims({i});
+    jobs.todo.push_back(i), jobs.begun.push_back(false);
+    return;
+  }
+  if (status) for (int s = 0; s < max_stay; ++s) if (g.stays[s].made && g.stays[s].file == i) drop_stay(s);
   // Saved during a background compile: what it made is of no use, and what was there before still is.
   string text;
   const bool late = jobs.background && (!read_file(f.path, text) || text != f.reads);
@@ -1619,6 +1761,14 @@ static void start_early(int layer) {
 }
 static int early_event() { return early ? plain_ones.event : -1; }
 
+// The file that it compiled, if any, compiles from the headers on.
+static void stay_ended(Jobs &jobs, int s) {
+  const size_t i = g.stays[s].file;
+  g.stays[s].pid = 0, drop_stay(s);
+  if (File &f = g.files[i]; f.stay == s && jobs.running.erase(i))
+    f.stay = -1, leave_claims({i}), jobs.todo.push_back(i), jobs.begun.push_back(false);
+}
+
 static bool compile(vector<size_t> todo, bool whole = false, bool background = false, Jobs *begun = nullptr) {
   Jobs own;
   if (!begun) own = prepare_jobs(std::move(todo), whole, background), begun = &own;
@@ -1639,11 +1789,15 @@ static bool compile(vector<size_t> todo, bool whole = false, bool background = f
     }
     if (!active(jobs) && next == jobs.todo.size() && (background || jobs.plain.empty())) break;
     if (!active(jobs) || (!background && !jobs.plain.empty() && active(jobs) < g.jobs)) continue;
-    pollfd all[max_layers + 1];
+    pollfd all[max_layers + 1 + max_stay];
     for (int j = 0; j <= k; ++j) all[j] = {g.fds[j][0], POLLIN, 0};
     all[k + 1] = {background ? g.listener : plain_ones.event, POLLIN, 0};
-    const int n = poll(all, k + 2, background || jobs.running.size() == jobs.waiting.size() ? -1 : 60000);
-    if (background && all[k + 1].revents && !jobs.stopped) jobs.stopped = true, ask(k, {"Z"});
+    for (int s = 0; s < max_stay; ++s) all[k + 2 + s] = {g.fds[max_layers + s][0], POLLIN, 0};
+    const int n = poll(all, k + 2 + max_stay, background || jobs.running.size() == jobs.waiting.size() ? -1 : 60000);
+    if (background && all[k + 1].revents && !jobs.stopped) {
+      jobs.stopped = true;
+      for (int j = 0; j <= k; ++j) ask(j, {"Z"}); // with optimization a file starts from the layer that has what it needs
+    }
     if (!n) {
       g.say += "gccplus: the compiler process does not answer\n";
       for (auto &[i, p] : jobs.running_plain) p->thread.join();
@@ -1652,7 +1806,16 @@ static bool compile(vector<size_t> todo, bool whole = false, bool background = f
       return false;
     }
     for (int j = 0; j <= k; ++j)
-      if (string m; all[j].revents && hear(j, m, 0)) finish_job(jobs, m);
+      if (string m; all[j].revents && hear(j, m, 0)) {
+        if (int pid; sscanf(m.c_str(), "X %d", &pid) == 1)
+          for (int s = 0; s < max_stay; ++s) if (g.stays[s].pid == pid) stay_ended(jobs, s);
+        finish_job(jobs, m);
+      }
+    for (int s = 0; s < max_stay; ++s)
+      if (string m; all[k + 2 + s].revents && hear(max_layers + s, m, 0)) {
+        if (int pid; sscanf(m.c_str(), "R 0 %d", &pid) == 1) g.stays[s].pid = pid;
+        else finish_job(jobs, m);
+      }
   }
   end_reserved();
   return background ? !jobs.stopped && jobs.plain.empty() : jobs.good;
@@ -1678,6 +1841,8 @@ static void apply_bodies(std::map<string, decltype(g)::Body> now_there) {
     if (auto it = g.applied.find(name); b.inlined && (it == g.applied.end() || it->second.hash != b.hash)) changed.insert(name);
   for (auto &[name, b] : g.applied) if (b.inlined && !now_there.count(name)) changed.insert(name);
   g.applied = std::move(now_there);
+  g.bodies_for.clear();
+  for (auto &[name, b] : g.applied) g.bodies_for += name + " " + b.hash + "\n";
   if (changed.empty()) return;
   for (size_t i = 0; i < g.files.size(); ++i) {
     string names;
@@ -1904,7 +2069,7 @@ static void refresh() {
   for (auto &f : g.files) key_of_headers(f); // ready for the next call
   for (size_t i = 0; i < g.files.size(); ++i) {
     File &f = g.files[i];
-    if (!f.part) continue;
+    if (!f.part && !f.moved) continue;
     pollfd p{g.listener, POLLIN, 0};
     if (poll(&p, 1, 0) > 0) return;
     if (f.key != key_with_headers(f)) continue;

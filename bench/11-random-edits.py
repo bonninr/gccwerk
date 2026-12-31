@@ -76,7 +76,7 @@ struct Error : std::runtime_error { int code; Error(int c) : std::runtime_error(
 static int start = counter() + 111;
 // What nothing reaches, until an edit does.
 struct Idler : Shape { int area() const override { return 781 + Idle<short>().get(2); } };
-static int idle_static(int x) { return idle_in_header(x) + 791; }
+static int idle_static(int x) { /*b*//*d*/ return idle_in_header(x) + 791; }
 int idle_a(int x) { return idle_static(x) + idle_b(x + 1) + 801; }
 std::unique_ptr<Shape> idle_shape(int) { return std::make_unique<Idler>(); }
 int table[] = {121, 131, 141};
@@ -84,11 +84,12 @@ inline int in_source(int x) { static int calls = 151; return x + calls++; }
 template <class T> static int local_template(T x) { return int(x) + 161; }
 template <> struct Trait<Named> { static int id() { return 171; } };
 static int own_forced(int x) { return forced(x) + forced_static(x) + Fast{x}.get() + 741; }
-static int helper(int x) { switch (x % 4) { case 0: return 181; case 1: return 191; case 2: return 201; default: return x + 211; } }
+static int helper(int x) { /*b*//*d*/ switch (x % 4) { case 0: return 181; case 1: return 191; case 2: return 201; default: return x + 211; } }
 static int still(int x) { /*t*/ return x + 651; }
-static int guarded(int x) { try { std::string s = "xyz"; return still(x) + 661; } catch (int e) { return e + 2000; } }
-std::unique_ptr<Shape> make(int n) { return std::make_unique<Square>(n); }
+static int guarded(int x) { /*b*//*d*/ try { std::string s = "xyz"; return still(x) + 661; } catch (int e) { return e + 2000; } }
+std::unique_ptr<Shape> make(int n) { shared += n; return std::make_unique<Square>(n); }
 int first() {
+  /*b*//*d*/
   std::vector<Local> l(3, Local{{1, 2, 3, 4}}); std::vector<Named> n(2, Named{{221, 231}});
   int r = total(l) + total(n) + l[0].f() + n[0].k() + start + table[1] + in_source(1) + in_source(2);
   try { if (r > 0) throw Error(r); } catch (const Error &e) { r += e.code + e.what()[1]; }
@@ -103,10 +104,10 @@ int first() {
 B = '''#include "h.h"
 struct Circle : Shape { int r = 301; int area() const override { return r + 311; } int twice() const override { return 321; } };
 static int idle_data[] = {811, 821};
-int idle_b(int x) { return idle_data[x & 1]++ + Idle<long>().get(x) + 831; }
+int idle_b(int x) { /*b*//*d*/ return idle_data[x & 1]++ + Idle<long>().get(x) + 831; }
 static std::string text = "b331" + std::to_string(counter());
 std::unique_ptr<Shape> other(int n) { auto c = std::make_unique<Circle>(); c->r += n; return c; }
-int second() { std::vector<long> v{341, 351}; return /*u*/total(v) + int(text.size()) + text[2] + apply([](int x) { return x - 361; }, 9) + Box<int>::made + shared + Trait<int>::id() + forced_twice(5) + all() + pick(4) + deep::er::lam(3); }
+int second() { /*b*//*d*/ std::vector<long> v{341, 351}; return /*u*/total(v) + int(text.size()) + text[2] + apply([](int x) { return x - 361; }, 9) + Box<int>::made + shared + Trait<int>::id() + forced_twice(5) + all() + pick(4) + deep::er::lam(3); }
 '''
 M = '''#include "h.h"
 #include <cstdio>
@@ -124,11 +125,18 @@ os.chdir(tempfile.mkdtemp())
 text = {'h.h': H, 'a.cc': A, 'b.cc': B, 'main.cc': M}
 for n, t in text.items():
     write(n, t)
-bad = parts = headers = 0
+body = ['static int s{n} = {k}; shared += s{n}++;', 'shared += [](int q) {{ return q + {k}; }}({n});', 'std::vector<int> v{n}(3, {k}); shared += v{n}[1] + int(v{n}.size());',
+        'std::string t{n} = "k{k}"; t{n} += "x"; shared += t{n}[1];', 'shared += make({n})->area();', 'shared += pick({n}) + apply([](int q) {{ return q * {k}; }}, 2);', '\n\n  shared += {k};\n',
+        'try {{ if (shared > {k}) throw {n}; }} catch (int e) {{ shared -= e; }}', 'shared ^= {k};', 'if (shared == {k}) return {n};', 'for (int i = 0; i < {n}; i++) shared += i * {k};',
+        'struct L{n} {{ int v = {k}; int get() const {{ return v + 1; }} }}; shared += L{n}{{}}.get();', 'thread_local int l{n} = {k}; shared += l{n}++;', 'static const std::string c{n} = "c{k}"; shared += c{n}[2];', '']
+last = 'a.cc'
+bad = parts = headers = stays = 0
 for step in range(count + 1):
     what = 'start'
     if step:
-        name = rnd.choice(['a.cc', 'a.cc', 'b.cc'] + ['h.h'] * 3)
+        name = last if rnd.random() < 0.6 else rnd.choice(['a.cc', 'a.cc', 'b.cc'] + ['h.h'] * 3) # often the same file again
+        if name != 'h.h':
+            last = name
         kind = rnd.random()
         numbers = [m for m in re.finditer(r'(?<![\w.])\d*1(?![\w.])|(?<=[abe])\d\d\d?(?=")', text[name]) if m.group() not in '10' and int(m.group()) > 10]
         if '/*t' in text[name] and rnd.random() < 0.15: # a function starts to throw, or stops
@@ -139,6 +147,11 @@ for step in range(count + 1):
             k = rnd.choice(['idle_a(3)', 'idle_b(4)', 'idle_shape(1)->twice()', 'idle_in_header(5)', 'Idle<char>().get(6)'])
             text[name] = text[name].replace('/*u*/', f'/*u*/{k} + /*e*/') if '/*e*/' not in text[name] else re.sub(r'/\*u\*/.*?/\*e\*/', '/*u*/', text[name])
             what = f'{name}: uses something else'
+        elif name != 'h.h' and rnd.random() < 0.6: # a function gets other code
+            m = rnd.choice(list(re.finditer(r'/\*b\*/.*?/\*d\*/', text[name], re.S)))
+            new = ' '.join(rnd.sample(body, rnd.randrange(1, 3))).format(n=step, k=step * 10 + 1)
+            text[name] = text[name][:m.start()] + '/*b*/' + new + '/*d*/' + text[name][m.end():]
+            what = f'{name}: other code in line {text[name][:m.start()].count(chr(10)) + 1}'
         elif kind < 0.75 or name == 'h.h':
             m = rnd.choice(numbers)
             text[name] = text[name][:m.start()] + str(rnd.randrange(1, 90) * 10 + 1) + text[name][m.end():]
@@ -163,12 +176,13 @@ for step in range(count + 1):
     parts += 'only functions of' in r.stderr and 'headers' not in r.stderr.split('only functions of')[1][:12]
     reused += sum(map(int, re.findall(r'functions: (\d+) as before', r.stderr)))
     headers += bool(re.search(r'only functions of \d+ headers', r.stderr))
+    stays += 'from the compiler that stayed' in r.stderr
     if 'WHY' in os.environ:
-        print(what, re.findall(r'whole file: .*|only functions.*|error: .*', r.stderr), flush=True)
+        print(what, re.findall(r'whole file: .*|only functions.*|error: .*|new here: .*|from the compiler that stayed: .*', r.stderr), flush=True)
     if r.returncode or want != got:
         bad += 1
         print(f'WRONG after edit {step}, {what}: exit {r.returncode}\n want {want.split()}\n got  {got.split()}\n{r.stderr[:500]}')
         if bad > 3:
             break
 subprocess.run([W + '/gccplus', '-stop'], env=env)
-print(f'seed {seed}: {step} edits, {parts} in function mode, {headers} in header mode, {bad} wrong' + (f', {reused} functions as before' if reused else '') + (f', {crashes} CRASHES' if crashes else ''))
+print(f'seed {seed}: {step} edits, {parts} in function mode, {headers} in header mode, {stays} from a compiler that stayed, {bad} wrong' + (f', {reused} functions as before' if reused else '') + (f', {crashes} CRASHES' if crashes else ''))

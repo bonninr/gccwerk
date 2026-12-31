@@ -260,6 +260,55 @@ sed -i 's|/\*more\*/|+ make()->get()|' reach/a.cc; h 'hook 1103 2203 33 304 405 
 sed -i 's|make()->get()|idle(1)|' reach/a.cc; h 'hook 1103 2203 33 304 405 18 ' 'another function' _Z4idlei 1
 sed -i 's|+ idle(1)||' reach/a.cc; h 'hook 1103 2203 33 304 405 13 ' 'all exported' _Z4idlei 1 -rdynamic
 (cd reach && "$G" -stop -- a.cc b.cc) > /dev/null 2>&1
+# Edits of function bodies one after the other: the compiler stays; and of an inline function in a header
+rm -rf stay && mkdir stay
+cat > stay/h.h <<'H'
+#pragma once
+#include <stdexcept>
+#include <string>
+#include <vector>
+inline int scale(int x) { std::vector<int> v(4, x); int r = 0; for (int i : v) r += i; return r; }
+inline int unused(int x) { return x - 1; }
+int one(int), two(int);
+H
+cat > stay/a.cc <<'H'
+#include "h.h"
+#include <cstdio>
+int main() { printf("%d %d\n", one(3), two(4)); }
+H
+cat > stay/b.cc <<'H'
+#include "h.h"
+static int inner(int x) { if (x > 50) throw std::out_of_range("x"); return x + 1; }
+int one(int x) {
+  int r = 1; // one
+  return r + inner(x) + scale(x);
+}
+int two(int x) {
+  std::string s = "ab"; // two
+  try { inner(x + 60); } catch (std::exception &e) { s += e.what(); }
+  return int(s.size()) + x;
+}
+int later(int x) { return x * 2; }
+H
+echo 'int far(int x) { return x; }' > stay/c.cc
+w() { # expected output, name, what the messages contain
+  (cd stay && timeout "${LIMIT:-60}" "$G" -v -o app -- -std=c++20 -O3 a.cc b.cc c.cc) > log 2>&1; c=$?; r=$(stay/app 2>&1)
+  if [ "$c $r" = "0 $1" ] && { [ -z "${3-}" ] || [ -n "$anchors" ] || grep -q -- "$3" log; }; then echo "ok: edits in a row, $2"; else bad=1; echo "WRONG: edits in a row, $2: got $c $r, expected 0 $1"; head -c 3000 log; fi
+}
+w '17 7' build
+sed -i 's/int r = .*one/int r = 2; \/\/ one/' stay/b.cc; w '18 7' first
+sed -i 's/int r = .*one/int r = 3; \/\/ one/' stay/b.cc; w '19 7' second 'compiler that stayed'
+sed -i 's/s = "ab"/s = "abcd"/; s/int r = .*one/int r = 4; r += int(std::string("xy").size()); \/\/ one/' stay/b.cc; w '22 9' 'two functions' 'compiler that stayed'
+sed -i 's/int r = .*one/int r = 4; r += later(x); \/\/ one/' stay/b.cc; (cd stay && "$G" -o app -- -std=c++20 -O3 a.cc b.cc c.cc) > log 2>&1; grep -q "'later' was not declared" log || { bad=1; echo 'WRONG: edits in a row: it sees a function from below'; head -c 3000 log; }
+sed -i 's/int r = .*one/int r = 10;\n  r += 10; \/\/ one/' stay/b.cc; w '36 9' 'more lines'
+sed -i 's/x + 1;/x + 2;/' stay/b.cc; w '37 9' 'a function that others copied'
+sed -i 's/r += 10; /r += zz; /' stay/b.cc; (cd stay && "$G" -o app -- -std=c++20 -O3 a.cc b.cc c.cc) > log 2>&1 && { bad=1; echo 'WRONG: edits in a row: no error'; }
+sed -i 's/r += zz; /r += 20; /' stay/b.cc; w '47 9' 'after an error'
+sed -i 's/r += 20; /r += 30; /' stay/b.cc; w '57 9' 'the next one' 'compiler that stayed'
+sed -i 's/int r = 0; for/int r = 5; for/' stay/h.h; w '62 9' header
+sed -i 's/int r = 5; for/int r = 0; for/' stay/h.h; w '57 9' 'header as before'
+sed -i 's/return x - 1/return x - 2/' stay/h.h; w '57 9' 'header function without a use'
+(cd stay && "$G" -stop -- a.cc b.cc c.cc) > /dev/null 2>&1
 # A header that the file does not include has already used the template that the file specializes
 rm -rf special && mkdir special
 printf '#pragma once\ntemplate <class T> struct Name { static int get() { return 1; } };\n' > special/first.h

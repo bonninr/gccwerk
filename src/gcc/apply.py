@@ -1382,6 +1382,49 @@ modref_summary_of (cgraph_node *node, int fresh)
 
 void
 modref_summaries::insert ("""))
+edit('gcc/cp/parser.cc',
+     ('  the_parser = NULL;\n\n  finish_translation_unit ();\n}\n', '''  the_parser = NULL;
+
+  finish_translation_unit ();
+}
+
+/* After the end of the file: new bodies for functions of it.  */
+
+void
+resident_parse_bodies (void)
+{
+  override_libcpp_locations = false;
+  cp_token token;
+  cp_lexer_get_preprocessor_token (C_LEX_STRING_NO_JOIN, &token);
+  cp_lexer *lexer = cp_lexer_alloc ();
+  lexer->buffer->quick_push (token);
+  cp_lexer_fill (lexer);
+  the_parser = cp_parser_new (lexer);
+  push_deferring_access_checks (flag_access_control ? dk_no_deferred : dk_no_check);
+  cp_parser_new_bodies (the_parser);
+  pop_deferring_access_checks ();
+  the_parser = NULL;
+}
+'''))
+edit('gcc/cp/pt.cc',
+     ('static GTY(()) struct pending_template *last_pending_template;\n', 'static GTY(()) struct pending_template *last_pending_template;\n\nconst void *\nresident_last_template (void)\n{\n  return last_pending_template;\n}\n\nconst char *\nresident_last_template_name (void)\n{\n  tree t = last_pending_template->tinst->maybe_get_node ();\n  return t && DECL_P (t) ? decl_as_string (t, TFF_DECL_SPECIFIERS) : "a class";\n}\n\n/* Trees that the collector does not find elsewhere.  */\nstatic GTY(()) tree kept_trees;\n\ntree *\nresident_kept_trees (void)\n{\n  return &kept_trees;\n}\n'))
+edit('gcc/tree-inline.cc',
+     ('static bool\nexpand_call_inline (', '/* Called when a copy of a function goes into another one.  */\nvoid (*symtab_inlined_hook) (tree);\n\nstatic bool\nexpand_call_inline ('),
+     ('  if (gimple_block (stmt))\n    (*debug_hooks->outlining_inline_function) (fn);\n', '  if (gimple_block (stmt))\n    (*debug_hooks->outlining_inline_function) (fn);\n  if (symtab_inlined_hook)\n    symtab_inlined_hook (fn);\n'))
+edit('gcc/ipa.cc',
+     ('bool\nsymbol_table::remove_unreachable_nodes (FILE *file)\n{\n', '/* Whether functions stay that nothing calls any more.  */\nbool symtab_keep_all = false;\n\nbool\nsymbol_table::remove_unreachable_nodes (FILE *file)\n{\n  if (symtab_keep_all)\n    return false;\n'))
+edit('gcc/ipa-inline-transform.cc',
+     ('void\nclone_inlined_nodes (', 'extern bool symtab_keep_all;\n\nvoid\nclone_inlined_nodes ('),
+     ('      if (!e->callee->callers->next_caller\n', '      if (!symtab_keep_all && !e->callee->callers->next_caller\n'),
+     ('	  if (!alias->callers\n', '	  if (!symtab_keep_all && !alias->callers\n'))
+edit('gcc/cgraph.cc',
+     ('void\ncgraph_node::release_body (', '/* Whether a function without a body still has its parameters.  */\nbool symtab_keep_arguments = false;\n\nvoid\ncgraph_node::release_body ('),
+     ('      if (!keep_arguments)\n', '      if (!keep_arguments && !symtab_keep_arguments)\n'))
+# A compiler that stays has no bodies any more, but the evaluation has its own copy.
+edit('gcc/cp/constexpr.cc',
+     ('static tree\ncxx_bind_parameters_in_call (', 'extern bool resident_goes_on;\n\nstatic tree\ncxx_bind_parameters_in_call ('),
+     ('  tree parms = DECL_ARGUMENTS (fun);\n', '  tree parms = DECL_ARGUMENTS (fun);\n  if (!parms && resident_goes_on)\n    if (constexpr_fundef *def = retrieve_constexpr_fundef (fun))\n      parms = def->parms;\n'),
+     ('      else if (!DECL_SAVED_TREE (fun))\n', '      else if (!DECL_SAVED_TREE (fun) && !(resident_goes_on && new_call.fundef && new_call.fundef->body))\n'))
 # When the early passes have changed each function, before the first pass that looks at all of them.
 edit('gcc/cgraphunit.cc',
      ('static void\nipa_passes (void)\n{\n', '/* Called after the early passes.  */\nvoid (*symtab_early_hook) (void);\n\nstatic void\nipa_passes (void)\n{\n'),
