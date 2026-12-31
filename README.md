@@ -63,7 +63,7 @@ gccwerk leaves out code that the program cannot reach. RocksDB is built with a s
 
 ## Quick start
 
-The [release page](https://github.com/bonninr/gccwerk/releases) has archives for eight Linux systems. An archive contains the compiler, the C++ library and the linker, and runs from any folder. It needs the assembler and the C library of the system, on Ubuntu the packages `binutils` and `libc6-dev`.
+The [release page](https://github.com/bonninr/gccwerk/releases) has archives for Linux on x86-64, arm64 and RISC-V. [Version 0.1.1](https://github.com/bonninr/gccwerk/releases/tag/v0.1.1) also has them for POWER, IBM Z and LoongArch. An archive contains the compiler, the C++ library and the linker, and runs from any folder. It needs the assembler and the C library of the system, on Ubuntu the packages `binutils` and `libc6-dev`.
 
 ```sh
 curl -fLO https://github.com/bonninr/gccwerk/releases/download/v0.1.2/gccwerk-0.1.2-x86_64-linux.tar.xz
