@@ -616,6 +616,15 @@ symtab_sleep (void)
 
 /* For work that looks for functions in the list.  */
 
+bool
+symtab_asleep (unsigned i, symtab_node **node)
+{
+  if (i >= sleepers.length ())
+    return false;
+  *node = sleepers[i]->previous == sleepers[i] ? sleepers[i] : NULL;
+  return true;
+}
+
 void
 symtab_wake_all (void)
 {
@@ -1373,6 +1382,10 @@ modref_summary_of (cgraph_node *node, int fresh)
 
 void
 modref_summaries::insert ("""))
+# When the early passes have changed each function, before the first pass that looks at all of them.
+edit('gcc/cgraphunit.cc',
+     ('static void\nipa_passes (void)\n{\n', '/* Called after the early passes.  */\nvoid (*symtab_early_hook) (void);\n\nstatic void\nipa_passes (void)\n{\n'),
+     ('      execute_ipa_pass_list (passes->all_small_ipa_passes);\n      if (seen_error ())\n\treturn;\n', '      execute_ipa_pass_list (passes->all_small_ipa_passes);\n      if (seen_error ())\n\treturn;\n      if (symtab_early_hook)\n\tsymtab_early_hook ();\n'))
 # The same for the whole file: if it is as before when the optimizations start, its object is too.
 edit('gcc/cgraphunit.cc',
      ('void\nsymbol_table::compile (void)\n{\n  if (seen_error ())\n    return;\n', '/* Whether the object of an earlier compiler has what this file makes.  */\nbool (*symtab_unit_hook) (void);\n\nvoid\nsymbol_table::compile (void)\n{\n  if (seen_error () || (symtab_unit_hook && symtab_unit_hook ()))\n    return;\n'))

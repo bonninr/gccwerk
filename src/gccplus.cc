@@ -217,7 +217,7 @@ static struct {
   std::unordered_set<string> words;                   // in the shared headers
   vector<string> link;
   bool exact = false, identical = false, optimised = false, relink = false;
-  bool bodies = false; // bodies.o is part of the program
+  bool bodies = false; // bodies.o is part of the program. With optimization there is none, but files compile with the bodies
   struct Body { string hash; bool inlined; };
   std::map<string, Body> applied; // the functions in it. Files compile with them too, for what is inlined
   int listener = -1; // a new call stops work in the background
@@ -1660,6 +1660,18 @@ static bool compile(vector<size_t> todo, bool whole = false, bool background = f
 
 // For headers where only bodies of functions changed: compiles those functions once for the program, as every other object
 // calls them by name. Then the headers in memory and all objects can stay.
+// With optimization, what a file got from a function can be anywhere in its object. Its graph shows if it had the function.
+static bool has_one(size_t i, const std::set<string> &names) {
+  static std::set<string> of;
+  static std::unordered_set<uint64_t> keys;
+  if (of != names) {
+    of = names, keys.clear();
+    for (auto &n : names) keys.insert(live::key(n));
+  }
+  if (i >= live::graphs.size() || !live::graphs[i]) return true;
+  auto &x = *live::graphs[i];
+  return std::any_of(x.names.begin(), x.names.begin() + x.first.size() - 1, [](uint64_t h) { return keys.count(h); });
+}
 static void apply_bodies(std::map<string, decltype(g)::Body> now_there) {
   std::set<string> changed; // among those that are copied into callers
   for (auto &[name, b] : now_there)
@@ -1669,6 +1681,10 @@ static void apply_bodies(std::map<string, decltype(g)::Body> now_there) {
   if (changed.empty()) return;
   for (size_t i = 0; i < g.files.size(); ++i) {
     string names;
+    if (g.optimised) {
+      g.files[i].again = g.files[i].again || g.files[i].plain || has_one(i, changed);
+      continue;
+    }
     if (g.files[i].plain || !read_file(object(i, ".log.nothrow.inlined"), names)) { g.files[i].again = true; continue; }
     for (size_t at = 0, e; !g.files[i].again && (e = names.find('\n', at)) != names.npos; at = e + 1)
       g.files[i].again = changed.count(names.substr(at, e - at));
@@ -1679,7 +1695,7 @@ static void new_bodies(const std::unordered_map<string, uint64_t> &loaded, bool 
   if (anew) made_for.clear();
   vector<std::pair<string, Text *>> changed;
   string now_for, list;
-  bool good = !g.optimised && !g.exact && g.layers.size() > 1;
+  bool good = (!g.optimised || (live::on() && live::known && !getenv("GCCPLUS_ALL_HEADERS"))) && !g.exact && g.layers.size() > 1;
   for (auto &[p, t] : g.texts) {
     if (t.base.empty()) continue;
     if (auto it = loaded.find(p); it == loaded.end() || it->second != t.base_key) continue;
@@ -1721,9 +1737,9 @@ static void new_bodies(const std::unordered_map<string, uint64_t> &loaded, bool 
       for (size_t from = 0; (from = log.find(mark, from)) != log.npos;) {
         char name[4096], hash[32];
         int inlined;
-        if (sscanf(log.c_str() + (from += mark.size()), "%4095s %31s %d", name, hash, &inlined) == 3) there[name] = {hash, inlined != 0};
+        if (sscanf(log.c_str() + (from += mark.size()), "%4095s %31s %d", name, hash, &inlined) == 3) there[name] = {hash, inlined || g.optimised};
       }
-      good = !status && !rename((at + ".new.o").c_str(), (at + ".o").c_str());
+      good = !status && (g.optimised || !rename((at + ".new.o").c_str(), (at + ".o").c_str()));
       if (good && g.verbose) g.say += format("only functions of %zu headers\n", changed.size());
       break;
     }
@@ -1741,7 +1757,7 @@ static bool link_program(string &log, bool plain_names = false) {
    for (auto &a : g.link) {
     if (a == "GCCPLUS_OUT") cmd.push_back(g.out + ".new");
     else if (a == "GCCPLUS_OBJECTS.o") {
-      if (g.bodies) cmd.push_back(g.objdir + "/bodies.o"); // first, so that its functions win
+      if (g.bodies && !g.optimised) cmd.push_back(g.objdir + "/bodies.o"); // first, so that its functions win
       for (size_t i = 0; i < g.files.size(); ++i) {
         if (g.files[i].part) cmd.push_back(object(i, ".part.o"));
         cmd.push_back(object(i, g.files[i].part ? ".old.o" : ".o"));
@@ -1778,7 +1794,7 @@ static vector<size_t> users_of_missing(const string &log, bool &bodies) {
     missing.insert(log.substr(at, e - at));
   }
   live::missing(missing);
-  if (g.bodies) {
+  if (g.bodies && !g.optimised) {
     std::set<string> found;
     undefined_in(g.objdir + "/bodies.o", missing, found);
     bodies = !found.empty();

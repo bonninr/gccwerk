@@ -57,9 +57,11 @@ extern bool (*symtab_elsewhere_hook) (symtab_node *);
 extern void (*symtab_prepare_hook) (void);
 extern void (*symtab_optimized_hook) (void);
 extern bool (*symtab_unit_hook) (void);
+extern void (*symtab_early_hook) (void);
 extern void symtab_wake_1 (symtab_node *);
 static void leave_to_others (vec<symtab_node *> &, bool = false);
 extern void symtab_wake_all (void);
+extern bool symtab_asleep (unsigned, symtab_node **);
 extern void (*compiled_hook) (void);
 extern tree cdtor_comdat_group (tree, tree);
 static void start_process (void);
@@ -104,6 +106,33 @@ stamp (const char *what)
   timespec t;
   clock_gettime (CLOCK_MONOTONIC, &t);
   fprintf (stderr, "at %.4f %s\n", t.tv_sec % 1000 + t.tv_nsec * 1e-9, what);
+}
+
+/* <assert.h> defines "assert" again each time, by whether NDEBUG is there.  */
+static bool ndebug_changes = false;
+static void (*define_before) (cpp_reader *, location_t, cpp_hashnode *), (*undef_before) (cpp_reader *, location_t, cpp_hashnode *);
+
+static void
+note_ndebug (cpp_hashnode *node)
+{
+  if (NODE_LEN (node) == 6 && !memcmp (NODE_NAME (node), "NDEBUG", 6))
+    ndebug_changes = true;
+}
+
+static void
+at_define (cpp_reader *reader, location_t loc, cpp_hashnode *node)
+{
+  note_ndebug (node);
+  if (define_before)
+    define_before (reader, loc, node);
+}
+
+static void
+at_undef (cpp_reader *reader, location_t loc, cpp_hashnode *node)
+{
+  note_ndebug (node);
+  if (undef_before)
+    undef_before (reader, loc, node);
 }
 
 static void
@@ -777,7 +806,10 @@ static void
 share_rest (bool early)
 {
   if (phase[0] && !early)
-    phase[3] = processor_time ();
+    {
+      phase[3] = processor_time ();
+      stamp ("inlined");
+    }
   static const bool on = !getenv ("GCCPLUS_KEEP_SMALL");
   if (unit < 0 || !claims || !optimize || resident_function_mode || resident_bodies_mode || seen_error () || !on)
     return;
@@ -1243,6 +1275,9 @@ resident_init (void)
   c_register_pragma_with_early_handler ("GCC", "gccplus_step", ignore, at_step);
   c_register_pragma_with_early_handler ("GCC", "gccplus_header", ignore, before_header);
   cpp_included_hook = note_include;
+  cpp_callbacks *callbacks = cpp_get_callbacks (parse_in);
+  define_before = callbacks->define, undef_before = callbacks->undef;
+  callbacks->define = at_define, callbacks->undef = at_undef;
   compiled_hook = resident_finish;
   if (const char *table = getenv ("GCCPLUS_REACHED"))
     {
@@ -1319,6 +1354,13 @@ read_text (const char *path, size_t *size)
 }
 
 /* Macros in the new text of FN whose definition comes after FN in the headers.  */
+static bool
+is_assert (cpp_hashnode *n)
+{
+  return !ndebug_changes && NODE_LEN (n) == 6 && !memcmp (NODE_NAME (n), "assert", 6)
+	 && in_system_header_at (n->value.macro->line);
+}
+
 static void
 check_macros (const char *p, const char *end, tree fn)
 {
@@ -1329,7 +1371,7 @@ check_macros (const char *p, const char *end, tree fn)
 	while (q < end && ISIDNUM (*q))
 	  q++;
 	cpp_hashnode *n = cpp_lookup (parse_in, (const unsigned char *) p, q - p);
-	if (cpp_user_macro_p (n) && n->value.macro
+	if (cpp_user_macro_p (n) && n->value.macro && !is_assert (n)
 	    && linemap_location_before_p (line_table, DECL_SOURCE_LOCATION (fn), n->value.macro->line))
 	  whole_file ("a macro from after the function");
 	p = q;
@@ -1347,7 +1389,14 @@ check_macros (const char *p, const char *end, tree fn)
 static void
 resident_read_bodies (const char *list, const char *path)
 {
-  symtab_wake_all ();
+  auto_vec<cgraph_node *> functions;
+  cgraph_node *node;
+  FOR_EACH_FUNCTION (node)
+    functions.safe_push (node);
+  symtab_node *sleeper;
+  for (unsigned i = 0; symtab_asleep (i, &sleeper); i++)
+    if (cgraph_node *f = safe_dyn_cast<cgraph_node *> (sleeper))
+      functions.safe_push (f);
   size_t size;
   char *lines = read_text (list, &size);
   FILE *out = fopen (path, "w");
@@ -1389,9 +1438,8 @@ resident_read_bodies (const char *list, const char *path)
 	  return r;
 	};
       const char *known = NULL;	/* the last file name, and whether it is this header */
-      bool same = false;
-      cgraph_node *node;
-      FOR_EACH_FUNCTION (node)
+      bool same = false, any_same = false;
+      for (cgraph_node *node : functions)
 	{
 	  tree fn = node->decl;
 	  function *f = DECL_STRUCT_FUNCTION (fn);
@@ -1409,6 +1457,7 @@ resident_read_bodies (const char *list, const char *path)
 	    }
 	  if (!same)
 	    continue;
+	  any_same = true;
 	  const place from = place_of (DECL_SOURCE_LOCATION (fn)), to = place_of (f->function_end_locus);
 	  bool any = false;
 	  for (change &c : all)
@@ -1445,8 +1494,9 @@ resident_read_bodies (const char *list, const char *path)
 	      free (body);
 	    }
 	}
+      /* The layer of a file can be one before this header.  Then the file reads the header itself.  */
       for (change &c : all)
-	if (!c.found)
+	if (!c.found && (resident_bodies_mode || any_same))
 	  whole_file ("an edit outside of plain functions");
     }
   if (fclose (out))
@@ -1918,6 +1968,12 @@ lower_run_once (void)
     use_level (f->decl, level);
 }
 
+static void
+early_passes_done (void)
+{
+  stamp ("early passes");
+}
+
 static bool
 before_optimizations (void)
 {
@@ -2004,6 +2060,7 @@ start_compiler (char **field)
     symtab_elsewhere_hook = emitted_elsewhere;
   symtab_optimized_hook = whole_file_optimized;
   symtab_unit_hook = optimize ? before_optimizations : NULL;
+  symtab_early_hook = early_passes_done;
   object_path = xstrdup (field[3]);
   symtab_prepare_hook = resident_prepare_symbols;
   if (!resident_bodies_mode && field[8] && *field[8])
@@ -2050,6 +2107,11 @@ resident_step (void)
       if (phase[0])
 	phase[1] = processor_time ();
       stamp ("parsed");
+      if (resident_bodies_mode && optimize) /* each file that has these functions compiles with them */
+	{
+	  fflush (NULL);
+	  _exit (seen_error () ? 1 : 0);
+	}
       if (resident_function_mode && !seen_error ())
 	for (int i = 0; i < edit_count; i++)
 	  if (!edits[i].found)
