@@ -61,6 +61,8 @@ The same with `-O3` on 12 threads, from the x86-64 package of version 0.1.2.
 
 gccwerk leaves out code that the program cannot reach. RocksDB is built with a small example, Jolt Physics with its unit tests and Bullet with its hello world. The less of a library a program uses, the faster the build. The gain also depends on the machine: on a Core i7-14700K with 8 threads, these full builds are 2.8 to 5.4 times faster than with GCC. [RESULTS.md](RESULTS.md#12-threads-with--o3) also has the times with all code kept, and the speed of the programs.
 
+The source in this repository is ahead of the package. Once a file has been edited, the next function edits in it take **0.37 s** in `db_impl.cc` and **0.55 s** in `version_set.cc`, and the edit of the header that 319 files use takes **1.29 s**. [The comparison with version 0.1.2](RESULTS.md#12-threads-with--o3-after-version-012) has all rows.
+
 ## Quick start
 
 The [release page](https://github.com/bonninr/gccwerk/releases) has archives for Linux on x86-64, arm64 and RISC-V. [Version 0.1.1](https://github.com/bonninr/gccwerk/releases/tag/v0.1.1) also has them for POWER, IBM Z and LoongArch. An archive contains the compiler, the C++ library and the linker, and runs from any folder. It needs the assembler and the C library of the system, on Ubuntu the packages `binutils` and `libc6-dev`.
@@ -139,7 +141,7 @@ GCC parses the same headers and compiles the same inline functions again for eve
 - One file compiles each inline or template function for all the others.
 - Optimised builds leave out what the program cannot reach, and after an edit keep the finished code of functions that stay the same.
 - After an edit inside a function, only that function compiles. The old code jumps to the new code.
-- A changed function body in a header compiles once for the program. Files with an inlined copy of it compile again, and all others stay.
+- A changed function body in a header compiles once for the program. Files with an inlined copy of it compile again, in optimised builds those that use the function, and all others stay.
 - A background recompile then replaces the patched object files.
 - `gccplus` compares files by content without comments, so a new time stamp alone triggers no work.
 
@@ -154,7 +156,7 @@ gccwerk is for the edit and test cycle of C++ programs. Use GCC for release buil
 - It builds programs from C++ files. C files and static libraries need a call of `gcc` or `ar`.
 - All files share one set of flags.
 - A new function, or a change outside of functions, compiles the whole file.
-- With `-O1` and higher, an edit reads the whole file again and optimises the functions that changed. On processors other than x86-64 it optimises the whole file.
+- With `-O1` and higher, the first edit of a file reads the whole file again and optimises the functions that changed. The next edits inside its functions read only these, except for constructors, inline functions and templates. On processors other than x86-64, an edit optimises the whole file.
 - An optimised program has no functions that nothing uses. To call one from a debugger or to look it up with `dlsym`, build with `-rdynamic` or with the environment variable `GCCPLUS_KEEP_UNUSED=1`.
 - An error in a shared header goes to `layers.log`. The files that include the header then show it.
 

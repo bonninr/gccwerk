@@ -61,6 +61,40 @@ The programs of both compilers compute the same results and run equally fast. Th
 | Jolt Physics performance test, `ConvexVsMesh`, one thread | 1.276 | 1.286 |
 | Bullet, 1,134 bodies, 260 steps | 1.177 | 1.182 |
 
+## 12 threads with `-O3`, after version 0.1.2
+
+AMD Ryzen 9 5900X with 12 threads on 6 cores, 64 GB of memory, Ubuntu 24.04, with nothing else running. The programs are those above. Both versions of gccwerk are packages from `build.sh`. The new one is commit 7ce84db. Each time is the middle of three runs, and of two for the first edit. GCC made each build and edit once. The last column compares GCC with the new version, for function edits with the next edit.
+
+After the first edit of a function in a file, a compiler stays ready for this file. The next edits of functions in it are faster.
+
+| | GCC 16.2 | 0.1.2 | New, build or first edit | New, next edits | |
+|---|---:|---:|---:|---:|---:|
+| RocksDB, full build, 337 files | 165 | 33.2 | **28.5** |  | 5.8x |
+| RocksDB, function edit in `coding.cc` | 0.66 | 0.13 | **0.14** | **0.09** | 7.3x |
+| RocksDB, function edit in `version_set.cc` | 15.7 | 2.50 | **2.71** | **0.55** | 29x |
+| RocksDB, function edit in `db_impl.cc` | 16.5 | 2.78 | **2.02** | **0.37** | 45x |
+| RocksDB, header `slice.h`, 319 files | 165 | 11.2 | **1.29** |  | 128x |
+| Jolt Physics, full build, 248 files | 63.7 | 17.2 | **17.4** |  | 3.7x |
+| Jolt Physics, function edit | 3.04 | 0.48 | **0.53** | **0.21** | 14x |
+| Jolt Physics, header that 6 files use | 7.16 | 0.61 | **0.28** |  | 26x |
+| Jolt Physics, header that all files use | 63.2 | 8.49 | **7.12** |  | 8.9x |
+| Bullet, full build, 174 files | 15.8 | 2.70 | **2.40** |  | 6.6x |
+| Bullet, function edit | 1.59 | 0.19 | **0.20** | **0.11** | 14x |
+| Bullet, header that 8 files use | 1.94 | 0.67 | **0.45** |  | 4.3x |
+| Bullet, header that 157 files use | 15.2 | 1.92 | **1.36** |  | 11x |
+
+Not every edit can use the compiler that stayed. Of 42 edits at random places in three source files of each program, it took 32 in RocksDB, 33 in Bullet and 17 in Jolt Physics. The others compiled the file from its headers on, which takes as long as a first edit.
+
+The programs compute the same results as those of GCC and run equally fast. Each time is the middle of seven runs.
+
+| Program, `-O3` | GCC 16.2 | New |
+|---|---:|---:|
+| RocksDB, 500,000 writes, 700,000 reads and three scans | 1.596 | 1.576 |
+| Jolt Physics performance test, `ConvexVsMesh`, one thread | 1.203 | 1.216 |
+| Bullet, 1,134 bodies, 260 steps | 1.118 | 1.122 |
+
+With `-O0` the times stay as they were, except for `slice.h` of RocksDB: this edit takes **0.15** instead of 14.0.
+
 ## 8 threads on a Core i7-14700K
 
 Intel Core i7-14700K with 8 threads on 8 performance cores, with the x86-64 package of version 0.1.2. Full builds. The times of gccwerk are the middle of three runs, GCC made each build once. RocksDB has 349 files here, with another small program.
