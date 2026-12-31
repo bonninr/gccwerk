@@ -22,11 +22,15 @@ Functions with forced inlining are the exception. Each file inlines them, as wit
 
 ## Optimised builds
 
-With `-O1` and higher, most of the time goes to the optimiser, and shared headers save little of it. Four things reduce that work:
+With `-O1` and higher, most of the time goes to the optimiser, and shared headers save little of it. These things reduce that work:
 
 - **Only what the program reaches.** After parsing, each compiler writes a list of its functions and variables and of what they use, and waits. When all lists are there, the server walks from `main`, the constructors of global objects and the names that libraries, assembly and linker sections can use. The compilers then go on with what the walk found and drop the rest.
+- **Virtual functions need a call.** The lists also say which places of which virtual tables a file calls. A virtual function that no reachable code can call is left out, and its place in the table holds the function that reports a pure virtual call. All of them stay when a library that is not known could make the call.
+- **Code that runs once gets less work.** The start and end of global objects compile with `-O1`, because this code runs a single time.
 - **One file optimises each shared function**, for all files whose copy would come out the same.
 - **After an edit, finished functions stay.** The whole file compiles again, but a function whose input to the optimiser is the same as before keeps its machine code. This needs code that does not depend on the other variables of the file. On processors other than x86-64, GCC addresses variables from an anchor in each file, so there the whole file is optimised again.
+- **The compiler of an edited file stays.** While it compiles the first edit of a file, it leaves a copy of itself behind, with the whole file read and analysed. The next edit of a function body in that file continues from the copy: only the edited functions are read again. The server keeps the copies of the last three files, as long as 30 % of the memory is free.
+- **A header edit asks who uses the function.** After an edit inside a function of a header, the server looks in the lists of all files and compiles only those that have this function.
 - **The order in which files go on** follows the amount of code that is left, largest first.
 
 The compilers that wait need memory. When less than a fifth of the memory is free, further files end after their list and start again later. Those that took over a second to read do so below a tenth.
@@ -34,6 +38,8 @@ The compilers that wait need memory. When less than a fifth of the memory is fre
 An edit can use a function that was left out. The server finds it in the lists, and the file with that function compiles again.
 
 Everything stays in the program when other code could look for it by name: shared libraries, `-rdynamic`, `-r`, linker scripts, plugins, coverage and link-time optimisation. The environment variable `GCCPLUS_KEEP_UNUSED=1` does the same for any program, for example to call unused functions from a debugger.
+
+Some edits need the whole file even when the compiler stayed: those of constructors, inline functions and templates, of functions that GCC has already copied into others, and edits that need a new template, a new global object or something that was left out. The copy checks this and hands over to a normal compile. The environment variable `GCCPLUS_NO_STAY=1` turns the copies off, `GCCPLUS_KEEP_VIRTUAL=1` keeps all virtual functions, and `GCCPLUS_ALL_HEADERS=1` compiles all files with an edited header.
 
 ## Function edits
 
@@ -49,7 +55,7 @@ For a new body of a function in a header, the last layer forks a compiler that r
 
 ## Changes to GCC
 
-`src/gcc/apply.py` adds hooks to 16 files of GCC, and `src/gcc/resident.cc` has the code behind them. Without the server, this GCC works like the original.
+`src/gcc/apply.py` adds hooks to 24 files of GCC, and `src/gcc/resident.cc` has the code behind them. Without the server, this GCC works like the original.
 
 ## Identical objects
 
