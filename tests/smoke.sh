@@ -183,9 +183,11 @@ thread_local Counts counts;
 void clear() { counts = {}; counts.first = 2; for (int i = 0; i < 8; ++i) counts.all[i] = i; }
 void fill(float *p, int n, float by) { for (int i = 0; i < n; ++i) p[i] = i * by + 0.25f; counts.used = weight(n); }
 H
+# With section anchors, code depends on the other variables of its file, so no function keeps its code (arm64, POWER, RISC-V, LoongArch)
+if "$P" -O3 -Q --help=optimizers 2> /dev/null | grep -q -- '-fsection-anchors.*enabled'; then anchors=1; echo "with section anchors: edits compile whole files"; else anchors=; fi
 o() { # expected output, name, what the messages contain
   (cd opt && timeout "${LIMIT:-60}" "$G" -v -o app -- -std=c++20 -O3 a.cc b.cc) > log 2>&1; c=$?; r=$(opt/app 2>&1)
-  if [ "$c $r" = "0 $1" ] && ! grep -q 'internal compiler\|other code\|other object' log && { [ -z "${3-}" ] || grep -q -- "$3" log; }; then echo "ok: optimized, $2"
+  if [ "$c $r" = "0 $1" ] && ! grep -q 'internal compiler\|other code\|other object' log && { [ -z "${3-}" ] || [ -n "$anchors" ] || grep -q -- "$3" log; }; then echo "ok: optimized, $2"
   else bad=1; echo "WRONG: optimized, $2: got $c $r, expected 0 $1"; head -c 3000 log; fi
 }
 export GCCPLUS_TIMES=1 # says how many functions are as before
