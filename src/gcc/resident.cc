@@ -34,6 +34,7 @@
 #include "gimple-iterator.h"
 #include "ssa.h"
 #include "cpplib.h"
+#include "ipa-utils.h"
 #include "resident.h"
 #include <sys/mman.h>
 #include <poll.h>
@@ -465,6 +466,8 @@ write_small (void)
 
 static void share_rest (bool = false);
 static char *read_text (const char *, size_t *);
+static bool write_calls (void);
+static const char *calls_path;	/* without shared headers: the folder for the slots that this file calls */
 
 /* With optimization: what the object of this file was made from, and the functions of headers that it has for other files
    and that it takes from them.  */
@@ -1224,7 +1227,11 @@ resident_init (void)
     split_init (how);
   const char *fd = getenv ("GCCPLUS_FD");
   if (!fd)
-    return;
+    {
+      if ((calls_path = getenv ("GCCPLUS_CALLS")) && optimize)
+	symtab_unit_hook = write_calls;
+      return;
+    }
   first_fd = atoi (fd);
   waiting = resident_active = true;
   unsetenv ("GCCPLUS_FD");
@@ -1588,6 +1595,103 @@ hash_symbol (symtab_node *n)
   return hash_name (name + (*name == '*')) | 1;
 }
 
+/* A virtual call reads one place of a virtual table.  Its key: the class that declares the function there first, and the
+   place.  For all classes with this table and all calls through it that is the same.  0 for a class of a library, which
+   can have calls that no file shows.  */
+static hash_map<tree, int> *table_sizes;
+
+static int
+table_size (tree type)
+{
+  bool there;
+  if (!table_sizes)
+    table_sizes = new hash_map<tree, int>;
+  int &n = table_sizes->get_or_insert (type, &there);
+  if (!there)
+    n = TYPE_BINFO (type) ? list_length (BINFO_VIRTUALS (TYPE_BINFO (type))) : 0;
+  return n;
+}
+
+static uint64_t
+slot_key (tree type, HOST_WIDE_INT place)
+{
+  static hash_map<tree, uint64_t> *names;
+  type = TYPE_MAIN_VARIANT (type);
+  while (CLASSTYPE_PRIMARY_BINFO (type))
+    {
+      tree base = TYPE_MAIN_VARIANT (BINFO_TYPE (CLASSTYPE_PRIMARY_BINFO (type)));
+      if (place >= table_size (base))
+	break;
+      type = base;
+    }
+  if (!names)
+    names = new hash_map<tree, uint64_t>;
+  bool there;
+  uint64_t &h = names->get_or_insert (type, &there);
+  if (!there)
+    h = DECL_IN_SYSTEM_HEADER (TYPE_NAME (type)) ? 0 : hash_name (mangle_type_string (type));
+  return h ? (h ^ (place + 1) * 0x9fb21c651e98df25ull) * 0x9e3779b97f4a7c15ull | 1 : 0;
+}
+
+/* Slots that a pointer to a member names.  */
+static vec<uint64_t> member_slots;
+
+void
+resident_member_slot (tree fn)
+{
+  if (resident_active || calls_path)
+    member_slots.safe_push (slot_key (DECL_CONTEXT (fn), tree_to_shwi (DECL_VINDEX (fn))));
+}
+
+/* The keys for the places of TABLE that BINFO and its bases use.  Those with two keys get 0.  */
+static void
+table_keys (tree table, tree binfo, vec<uint64_t> &keys, vec<bool> &known)
+{
+  tree v;
+  unsigned HOST_WIDE_INT offset;
+  if (BINFO_VTABLE (binfo) && vtable_pointer_value_to_vtable (BINFO_VTABLE (binfo), &v, &offset) && v == table)
+    {
+      const unsigned first = offset / tree_to_uhwi (TYPE_SIZE_UNIT (TREE_TYPE (TREE_TYPE (table))));
+      for (int k = 0, n = table_size (TYPE_MAIN_VARIANT (BINFO_TYPE (binfo))); k < n && first + k < keys.length (); k++)
+	{
+	  const uint64_t key = slot_key (BINFO_TYPE (binfo), k);
+	  keys[first + k] = !known[first + k] || keys[first + k] == key ? key : 0;
+	  known[first + k] = true;
+	}
+    }
+  tree base;
+  for (int i = 0; BINFO_BASE_ITERATE (binfo, i, base); i++)
+    table_keys (table, base, keys, known);
+}
+
+/* The slots that the code of F calls.  */
+template <typename D>
+static void
+called_slots (cgraph_node *f, D &&add)
+{
+  for (cgraph_edge *e = f->indirect_calls; e; e = e->next_callee)
+    if (tree fn = e->call_stmt ? gimple_call_fn (e->call_stmt) : NULL_TREE; fn && TREE_CODE (fn) == OBJ_TYPE_REF)
+      if (tree type = obj_type_ref_class (fn); type && CLASS_TYPE_P (type))
+	if (uint64_t key = slot_key (type, tree_to_shwi (OBJ_TYPE_REF_TOKEN (fn))))
+	  add (key);
+}
+
+static bool
+write_calls (void)
+{
+  char name[32];
+  snprintf (name, sizeof name, "/%016llx.calls", (unsigned long long) (hash_name (main_input_filename) | 1));
+  if (FILE *f = fopen (concat (calls_path, name, NULL), "w"))
+    {
+      cgraph_node *n;
+      FOR_EACH_FUNCTION (n)
+	called_slots (n, [&] (uint64_t key) { fwrite (&key, 8, 1, f); });
+      fwrite (member_slots.address (), 8, member_slots.length (), f);
+      fclose (f);
+    }
+  return false;
+}
+
 /* The program has code that nothing in it can reach, from its start on.  That is known when all files are parsed: this one
    says what each of its symbols uses, and waits for the names that count.  What is left out here becomes a declaration.  */
 static void
@@ -1596,6 +1700,11 @@ ask_what_is_reached (void)
   hash_map<symtab_node *, uint32_t> place;
   auto_vec<symtab_node *> nodes;
   auto_vec<uint32_t> first, uses, roots;
+  struct table_place { uint32_t table, function; uint64_t key; };
+  auto_vec<table_place> tables;
+  auto_vec<unsigned> places; /* of these, in the initializer */
+  struct call { uint32_t from, unused; uint64_t key; };
+  auto_vec<call> calls;
   auto number = [&] (symtab_node *n) {
     bool there;
     uint32_t &k = place.get_or_insert (n, &there);
@@ -1615,9 +1724,43 @@ ask_what_is_reached (void)
       if (cgraph_node *f = dyn_cast<cgraph_node *> (n))
 	for (cgraph_edge *e = f->callees; e; e = e->next_callee)
 	  uses.safe_push (number (e->callee));
+      /* A virtual table needs a function if there is a call of its place.  */
+      hash_set<symtab_node *> by_call;
+      if (VAR_P (n->decl) && DECL_VIRTUAL_P (n->decl) && DECL_INITIAL (n->decl)
+	  && TREE_CODE (DECL_INITIAL (n->decl)) == CONSTRUCTOR && CLASS_TYPE_P (DECL_CONTEXT (n->decl)))
+	{
+	  tree table = DECL_INITIAL (n->decl), value;
+	  auto_vec<uint64_t> keys;
+	  auto_vec<bool> known;
+	  keys.safe_grow_cleared (CONSTRUCTOR_NELTS (table)), known.safe_grow_cleared (CONSTRUCTOR_NELTS (table));
+	  table_keys (n->decl, TYPE_BINFO (DECL_CONTEXT (n->decl)), keys, known);
+	  unsigned at;
+	  auto_vec<symtab_node *> always;
+	  FOR_EACH_CONSTRUCTOR_VALUE (CONSTRUCTOR_ELTS (table), at, value)
+	    {
+	      STRIP_NOPS (value);
+	      if (TREE_CODE (value) != ADDR_EXPR || TREE_CODE (TREE_OPERAND (value, 0)) != FUNCTION_DECL)
+		continue;
+	      symtab_node *f = symtab_node::get (TREE_OPERAND (value, 0));
+	      if (!f)
+		continue;
+	      if (!keys[at])
+		{
+		  always.safe_push (f);
+		  continue;
+		}
+	      by_call.add (f);
+	      tables.safe_push ({ k, number (f), keys[at] }), places.safe_push (at);
+	    }
+	  for (symtab_node *f : always)
+	    by_call.remove (f);
+	}
+      if (cgraph_node *f = dyn_cast<cgraph_node *> (n))
+	called_slots (f, [&] (uint64_t key) { calls.safe_push ({ k, 0, key }); });
       ipa_ref *ref = NULL;
       for (unsigned i = 0; n->iterate_reference (i, ref); i++)
-	uses.safe_push (number (ref->referred));
+	if (!by_call.contains (ref->referred))
+	  uses.safe_push (number (ref->referred));
       if (n->same_comdat_group)
 	uses.safe_push (number (n->same_comdat_group));
       if (n->force_output || n->ref_by_asm || n->no_reorder || DECL_PRESERVE_P (n->decl) || n->in_init_priority_hash
@@ -1651,7 +1794,9 @@ ask_what_is_reached (void)
 		     : !DECL_COMDAT (nodes[k]->decl) ? 1 : nodes[k]->forced_by_abi ? 3 : 2);
   const char *path = concat (nothrow_path, ".graph", NULL);
   FILE *f = fopen (path, "w");
-  const uint32_t head[5] = { defined, nodes.length (), uses.length (), roots.length (), in_asm.length () };
+  for (uint64_t key : member_slots)
+    calls.safe_push ({ ~0u, 0, key });
+  const uint32_t head[7] = { defined, nodes.length (), uses.length (), roots.length (), in_asm.length (), tables.length (), calls.length () };
   if (!f)
     fatal_error (UNKNOWN_LOCATION, "cannot write %qs: %m", path);
   fwrite (head, sizeof head, 1, f);
@@ -1661,6 +1806,8 @@ ask_what_is_reached (void)
   fwrite (uses.address (), 4, uses.length (), f);
   fwrite (roots.address (), 4, roots.length (), f);
   fwrite (kinds.address (), 1, kinds.length (), f);
+  fwrite (tables.address (), sizeof (table_place), tables.length (), f);
+  fwrite (calls.address (), sizeof (call), calls.length (), f);
   fclose (f);
   char text[32];
   snprintf (text, sizeof text, "G %d", unit);
@@ -1676,8 +1823,25 @@ ask_what_is_reached (void)
     }
   if (answer == 3) /* too many wait */
     _exit (78);
-  if (answer != 1) /* all of it */
+  if (answer != 1 && answer != 4) /* all of it */
     return;
+  /* What no call reads goes from the virtual tables.  With 4, a library can have such calls.  */
+  hash_set<varpool_node *> changed;
+  for (unsigned i = 0; answer == 1 && i < tables.length (); i++)
+    if (!is_reached (tables[i].key))
+      {
+	varpool_node *v = as_a<varpool_node *> (nodes[tables[i].table]);
+	tree &value = CONSTRUCTOR_ELT (DECL_INITIAL (v->decl), places[i])->value;
+	value = fold_convert (TREE_TYPE (value), build1 (ADDR_EXPR, build_pointer_type (TREE_TYPE (abort_fndecl)), abort_fndecl));
+	TREE_ADDRESSABLE (abort_fndecl) = 1;
+	TREE_CONSTANT (value) = 1;
+	changed.add (v);
+      }
+  for (varpool_node *v : changed)
+    {
+      v->remove_all_references ();
+      record_references_in_initializer (v->decl, false);
+    }
   auto_vec<symtab_node *> gone;
   for (unsigned k = 0; k < defined; k++)
     if (kinds[k] && !is_reached (names[k]))

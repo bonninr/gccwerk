@@ -47,6 +47,8 @@ extern void resident_reuse_finish (void);
 extern bool resident_test_switch (const char *);
 /* A key for all of the file, before the optimizations.  WARNINGS is their number up to there.  */
 extern bool resident_reuse_unit (uint64_t *, int *warnings);
+/* A pointer to this virtual member function.  */
+extern void resident_member_slot (tree);
 /* Before the call graph is analyzed.  */
 extern void resident_prepare_symbols (void);
 

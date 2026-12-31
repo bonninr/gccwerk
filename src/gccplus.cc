@@ -1034,12 +1034,19 @@ static bool link_command(string &log) {
 // What the program reaches from its start on. Before the optimizations each compiler writes what the functions and
 // variables of its file use, and leaves out what nothing reaches. The first build waits until all files are known. Later
 // ones start from the names of before, and compile a file again when an edit reaches something that it left out.
+//
+// A virtual table needs only the functions at places that some code calls. A place has a key that all files with the table
+// agree on, see slot_key in resident.cc. The other places get the function that ends the program after a pure virtual call.
 namespace live {
+struct Slot { uint32_t table, function; uint64_t key; }; // the function at a place of the table, if that is called
+struct Call { uint32_t from, unused; uint64_t key; };    // of a place, in the function FROM or in any
 struct Graph {
   vector<uint64_t> names;       // of the definitions, then of what else they use; 0 for a local one
   vector<uint32_t> first, uses; // uses of definition d: uses[first[d]] to uses[first[d + 1] - 1]
   vector<uint32_t> roots;
   string kinds;                 // 0 local, 1 one for the program, 2 in each file that uses it, 3 in this one for all
+  vector<Slot> slots;           // by table
+  vector<Call> calls;           // by function
   vector<char> seen;
   size_t work = 0;              // a guess for the time to compile what is reached
   bool answered = false;
@@ -1053,6 +1060,8 @@ static vector<std::pair<uint32_t, uint32_t>> todo;
 static std::set<size_t> again; // left out something that is reached now
 static size_t count = 0;
 static bool known = false;     // the names of an earlier build are there
+static bool open = false;      // a library can call virtual functions
+static std::unordered_map<uint64_t, vector<std::pair<uint32_t, uint32_t>>> not_called; // key: file and place in slots
 static constexpr size_t most_files = live_files, slots = live_slots;
 
 static uint64_t key(string_view s) { // as in resident.cc
@@ -1079,6 +1088,10 @@ static void prepare() {
   if (ftruncate(g.reached_fd, most_files * 4 + slots * 8)) perror("gccplus"), exit(1);
   g.answers = static_cast<uint32_t *>(mmap(nullptr, most_files * 4 + slots * 8, PROT_READ | PROT_WRITE, MAP_SHARED, g.reached_fd, 0));
   g.reached = reinterpret_cast<uint64_t *>(g.answers + most_files);
+  setenv("GCCPLUS_CALLS", fs::absolute(g.objdir).c_str(), 1);
+  for (auto *all : {&g.flags, &g.libs})
+    for (string_view a : *all) if (a.starts_with("-nostd") || a.starts_with("-nodefault") || a.starts_with("-fvtable-verify")) open = true;
+  if (getenv("GCCPLUS_KEEP_VIRTUAL")) open = true;
 }
 static bool on() { return g.answers && g.files.size() < most_files; }
 static bool has(uint64_t h) {
@@ -1104,6 +1117,17 @@ static void reach(uint64_t h) {
     visit(places[p].file, places[p].node);
   }
 }
+static void use(uint32_t file, uint32_t node) { visit(file, node), reach(graphs[file]->names[node]); }
+static void call(uint64_t key) {
+  if (has(key)) return;
+  reach(key);
+  if (auto w = not_called.extract(key); !w.empty())
+    for (auto [file, k] : w.mapped()) {
+      if (!graphs[file] || k >= graphs[file]->slots.size() || graphs[file]->slots[k].key != key) continue; // of before
+      if (graphs[file]->answered) again.insert(file);
+      use(file, graphs[file]->slots[k].function);
+    }
+}
 static void walk() {
   while (!todo.empty()) {
     auto [file, node] = todo.back();
@@ -1111,7 +1135,11 @@ static void walk() {
     Graph &x = *graphs[file];
     if (x.kinds[node]) reach(x.names[node]);
     x.work += 4 + x.first[node + 1] - x.first[node];
-    for (uint32_t u = x.first[node]; u < x.first[node + 1]; ++u) visit(file, x.uses[u]), reach(x.names[x.uses[u]]);
+    for (uint32_t u = x.first[node]; u < x.first[node + 1]; ++u) use(file, x.uses[u]);
+    for (auto c = std::lower_bound(x.calls.begin(), x.calls.end(), node, [](auto &a, uint32_t n) { return a.from < n; }); c != x.calls.end() && c->from == node; ++c) call(c->key);
+    for (auto s = std::lower_bound(x.slots.begin(), x.slots.end(), node, [](auto &a, uint32_t n) { return a.table < n; }); s != x.slots.end() && s->table == node; ++s)
+      if (open || has(s->key)) use(file, s->function);
+      else not_called[s->key].push_back({file, uint32_t(s - x.slots.begin())});
   }
 }
 static void root(uint64_t h) {
@@ -1120,12 +1148,13 @@ static void root(uint64_t h) {
 static void start_at(size_t i) {
   Graph &x = *graphs[i];
   for (uint32_t r : x.roots) visit(i, r);
+  for (auto c = x.calls.rbegin(); c != x.calls.rend() && c->from == ~0u; ++c) call(c->key);
   for (uint32_t d = 0; d < x.kinds.size(); ++d)
     if (x.kinds[d] && (has(x.names[d]) || (x.kinds[d] == 1 ? in_libraries : wanted_by_libraries).count(x.names[d]))) visit(i, d);
   walk();
 }
 // The names that an object or a library has, and those that it lacks.
-static void names_of(string_view o, bool all) {
+static void names_of(string_view o, bool all, bool own = true) {
   if (o.size() < sizeof(Elf64_Ehdr) || o.substr(0, 4) != ELFMAG) return;
   auto *e = reinterpret_cast<const Elf64_Ehdr *>(o.data());
   if (e->e_shoff + e->e_shnum * sizeof(Elf64_Shdr) > o.size()) return;
@@ -1136,7 +1165,9 @@ static void names_of(string_view o, bool all) {
       Elf64_Sym y;
       memcpy(&y, o.data() + s[i].sh_offset + k * sizeof y, sizeof y);
       if (!y.st_name || ELF64_ST_BIND(y.st_info) == STB_LOCAL) continue;
-      const uint64_t h = key(o.data() + s[s[i].sh_link].sh_offset + y.st_name);
+      const char *name = o.data() + s[s[i].sh_link].sh_offset + y.st_name;
+      const uint64_t h = key(name);
+      if (!own && !strncmp(name, "_Z", 2) && strncmp(name, "_ZGV", 4)) open = true; // not the vector functions of the C library
       if (!all) { if (y.st_shndx == SHN_UNDEF) root(h); continue; }
       in_libraries.insert(h);
       if (y.st_shndx == SHN_UNDEF) wanted_by_libraries.insert(h);
@@ -1148,13 +1179,16 @@ static void read_library(const string &path, const vector<string> &dirs, int dep
   if (!done.insert(path).second || depth > 3) return;
   string text;
   if (!read_file(path, text)) return;
+  // The ones that belong to the compiler call virtual functions only of classes in system headers.
+  const string file = fs::path(path).filename();
+  const bool own = file.starts_with("libstdc++") || file.starts_with("libsupc++") || file.starts_with("libgcc") || file.starts_with("crt");
   if (text.starts_with("!<arch>\n")) {
     for (size_t at = 8; at + 60 <= text.size();) {
       const size_t size = strtoul(text.c_str() + at + 48, nullptr, 10);
       string part = text.substr(at + 60, size); // for the alignment
-      names_of(part, true), at += 60 + size + size % 2;
+      names_of(part, true, own), at += 60 + size + size % 2;
     }
-  } else if (text.starts_with(ELFMAG)) names_of(text, true);
+  } else if (text.starts_with(ELFMAG)) names_of(text, true, own);
   else if (text.size() < 65536) // a script of the linker that names the libraries
     for (auto &w : words_of(text)) {
       if (w[0] == '/') read_library(w, dirs, depth + 1);
@@ -1188,16 +1222,16 @@ static bool add(size_t i) {
   if (graphs.size() < g.files.size()) graphs.resize(g.files.size());
   graphs[i].reset(), again.erase(i);
   string b;
-  uint32_t head[5];
+  uint32_t head[7];
   if (!read_file(object(i, ".log.nothrow.graph"), b) || b.size() < sizeof head) return false;
   memcpy(head, b.data(), sizeof head);
-  auto [d, n, u, r, words] = head;
-  if (b.size() != sizeof head + 8ull * (n + words) + 4ull * (d + 1) + 4ull * u + 4ull * r + d) return false;
+  auto [d, n, u, r, words, slots_there, calls_there] = head;
+  if (b.size() != sizeof head + 8ull * (n + words) + 4ull * (d + 1) + 4ull * u + 4ull * r + d + sizeof(Slot) * slots_there + sizeof(Call) * calls_there) return false;
   auto x = std::make_unique<Graph>();
   const char *at = b.data() + sizeof head;
   auto take = [&](auto &v, size_t k) { v.resize(k), memcpy(v.data(), at, k * sizeof v[0]), at += k * sizeof v[0]; };
   vector<uint64_t> in_asm;
-  take(x->names, n), take(in_asm, words), take(x->first, d + 1), take(x->uses, u), take(x->roots, r), take(x->kinds, d);
+  take(x->names, n), take(in_asm, words), take(x->first, d + 1), take(x->uses, u), take(x->roots, r), take(x->kinds, d), take(x->slots, slots_there), take(x->calls, calls_there);
   x->seen.assign(d, false);
   for (uint32_t k = 0; k < d; ++k) {
     if (!x->kinds[k]) continue;
@@ -1210,8 +1244,29 @@ static bool add(size_t i) {
 }
 static void answer(size_t i, uint32_t what) {
   if (what == 1 && i < graphs.size() && graphs[i]) graphs[i]->answered = true;
+  if (what == 1 && open) what = 4;
   __atomic_store_n(&g.answers[i], count > slots / 4 * 3 ? 2 : what, __ATOMIC_RELEASE);
   syscall(SYS_futex, &g.answers[i], FUTEX_WAKE, 1, nullptr, nullptr, 0);
+}
+// The places that a file without shared headers calls.
+static string calls_of(size_t i) {
+  char name[32];
+  snprintf(name, sizeof name, "/%016llx.calls", static_cast<unsigned long long>(key(g.files[i].path)));
+  return g.objdir + name;
+}
+static void add_plain(size_t i) {
+  if (string o; read_file(object(i), o)) names_of(o, false);
+  string text;
+  if (!read_file(calls_of(i), text) && !std::exchange(open, true)) { // it can call any
+    vector<uint64_t> all;
+    for (auto &[h, where] : not_called) all.push_back(h);
+    for (uint64_t h : all) call(h);
+  }
+  for (size_t at = 0; at + 8 <= text.size(); at += 8) {
+    uint64_t h;
+    memcpy(&h, text.data() + at, 8), call(h);
+  }
+  if (known) walk();
 }
 // All files are there.
 static void decide() {
@@ -1392,7 +1447,7 @@ static void go_on_waiting(Jobs &jobs, bool all_started) {
     if (!all_started || active(jobs) || !jobs.plain.empty() || (jobs.waiting.empty() && jobs.later.empty())) return;
     stamp("all files known");
     live::decide();
-    stamp("knows what the program reaches");
+    stamp(live::open ? "knows what the program reaches, with all virtual functions" : "knows what the program reaches");
     jobs.ready.assign(jobs.waiting.begin(), jobs.waiting.end());
     std::sort(jobs.ready.begin(), jobs.ready.end(), [](size_t a, size_t b) { return live::graphs[a]->work < live::graphs[b]->work; });
     for (size_t i : std::exchange(jobs.later, {})) jobs.todo.push_back(i), jobs.begun.push_back(false);
@@ -1451,7 +1506,7 @@ static void care_for_plain(Jobs &jobs, size_t limit) {
     g.say += p->log;
     f.time = now() - f.start;
     if (!p->good || !plain_result(i)) { jobs.good = false, f.most = max_layers; continue; }
-    if (string o; live::on() && read_file(object(i), o)) live::names_of(o, false);
+    if (live::on()) live::add_plain(i);
     if (g.verbose && f.plain) g.say += "a macro of the shared headers changes in " + f.path + "\n";
     else if (g.verbose) {
       string log;

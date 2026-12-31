@@ -244,6 +244,9 @@ edit('gcc/cp/pt.cc',
      ('#include "gcc-rich-location.h"\n', '#include "gcc-rich-location.h"\n#include "resident.h"\n'),
      ('	DECL_EXTERNAL (result) = 0;\n    }\n\n  /* If EXTERN_P,', '	{\n	  DECL_EXTERNAL (result) = 0;\n	  resident_instantiated_before (result);\n	}\n    }\n\n  /* If EXTERN_P,'),
      ('	  bool complete = tinst_complete_p (tinst);\n', '	  bool complete = tinst_complete_p (tinst) || resident_skip (tinst->maybe_get_node ());\n'))
+edit('gcc/cp/typeck.cc', ('#include "gimplify.h"\n', '#include "gimplify.h"\n#include "resident.h"\n'),
+     ('      tree orig_class = DECL_CONTEXT (fn);\n      tree binfo = binfo_or_else (orig_class, fn_class);\n',
+      '      tree orig_class = DECL_CONTEXT (fn);\n      tree binfo = binfo_or_else (orig_class, fn_class);\n      resident_member_slot (fn);\n'))
 edit('gcc/cp/optimize.cc', ('static tree\ncdtor_comdat_group (', 'extern tree cdtor_comdat_group (tree, tree);\n\ntree\ncdtor_comdat_group ('))
 edit('gcc/cp/decl2.cc',
      ('/* This routine is called at the end of compilation.\n',
